@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tank lidar</title>
+<style>
+:root{--bg:#0f1115;--panel:#171a21;--line:#2a2f3a;--text:#e6e8ec;--muted:#8b93a3;
+--pt:#4cc9f0;--near:#f25f5c;--own:#f5a524;--blind:#f25f5c;--ring:#262b36;--robot:#9aa3b2}
+*{box-sizing:border-box}html,body{margin:0;background:var(--bg);color:var(--text);
+font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+.wrap{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:16px;padding:16px;max-width:1400px;margin:0 auto}
+@media(max-width:900px){.wrap{grid-template-columns:1fr}}
+.stage{background:var(--panel);border:1px solid var(--line);border-radius:12px;position:relative;aspect-ratio:1/1;min-height:320px}
+canvas{width:100%;height:100%;display:block;border-radius:12px}
+.side{display:flex;flex-direction:column;gap:12px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px 14px}
+.card h2{font-size:12px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);margin:0 0 8px}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:4px 12px}.kv span:nth-child(odd){color:var(--muted)}
+.kv span:nth-child(even){text-align:right;font-variant-numeric:tabular-nums}
+label{display:block;color:var(--muted);font-size:12px;margin:8px 0 2px}
+input[type=range]{width:100%}select,button{background:#222733;color:var(--text);border:1px solid var(--line);
+border-radius:8px;padding:6px 10px;font:inherit}button{cursor:pointer}button:hover{border-color:#3d4556}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}.chk{display:flex;align-items:center;gap:6px;color:var(--text);font-size:13px}
+.warn{color:var(--near)}.ok{color:#57cc99}.legend div{display:flex;align-items:center;gap:8px;margin:3px 0;color:var(--muted);font-size:13px}
+.dot{width:10px;height:10px;border-radius:50%}.bar{width:14px;height:4px;border-radius:2px}
+#err{display:none;background:#3a1d1f;border:1px solid #6b2a2d;color:#ffd7d6;border-radius:12px;padding:10px 12px}
+</style></head><body>
+<div class="wrap">
+  <div class="stage"><canvas id="c"></canvas></div>
+  <div class="side">
+    <div id="err"></div>
+    <div class="card"><h2>Live</h2><div class="kv">
+      <span>Rotation rate</span><span id="hz">–</span>
+      <span>Points per rotation</span><span id="np">–</span>
+      <span>Nearest obstacle</span><span id="near">–</span>
+      <span>Own-robot points</span><span id="own">–</span>
+      <span>Rotations seen</span><span id="cnt">–</span>
+    </div></div>
+    <div class="card"><h2>Blind sectors</h2><div id="blind" style="font-size:13px">–</div></div>
+    <div class="card"><h2>View</h2>
+      <label for="range">Range</label>
+      <select id="range"><option>1</option><option selected>3</option><option>5</option><option>8</option><option>12</option></select> m
+      <label for="off">Forward offset: <b id="offv">0</b>° <span id="cfgoff" style="color:var(--muted)"></span></label>
+      <input id="off" type="range" min="-180" max="180" value="0">
+      <label for="trail">Trail (rotations kept): <b id="trailv">1</b></label>
+      <input id="trail" type="range" min="1" max="20" value="1">
+      <div class="row"><label class="chk"><input id="mirror" type="checkbox"> Mirror</label>
+      <label class="chk"><input id="pause" type="checkbox"> Pause</label></div>
+      <div class="row"><button id="png">Save image</button><button id="json">Save scan</button></div>
+    </div>
+    <div class="card legend"><h2>Key</h2>
+      <div><span class="dot" style="background:var(--pt)"></span>Return</div>
+      <div><span class="dot" style="background:var(--near)"></span>Nearest obstacle</div>
+      <div><span class="dot" style="background:var(--own)"></span><span id="ownlbl">Robot's own parts</span></div>
+      <div><span class="bar" style="background:var(--blind)"></span>Blind sector</div>
+    </div>
+    <div class="card"><h2>Lidar</h2><div class="kv" id="info"></div></div>
+  </div>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+const cv=$('c'),ctx=cv.getContext('2d');
+const store={get(k,d){try{const v=localStorage.getItem('lv.'+k);return v===null?d:v}catch(e){return d}},
+             set(k,v){try{localStorage.setItem('lv.'+k,v)}catch(e){}}};
+$('off').value=store.get('off',0);$('range').value=store.get('range','3');$('mirror').checked=store.get('mirror','0')==='1';
+let last=null,trail=[];
+function css(n){return getComputedStyle(document.documentElement).getPropertyValue(n).trim()}
+function resize(){const r=cv.getBoundingClientRect(),d=window.devicePixelRatio||1;cv.width=r.width*d;cv.height=r.height*d;draw()}
+window.addEventListener('resize',resize);
+function toXY(angle,mm,cx,cy,scale){
+  const off=+$('off').value,m=$('mirror').checked?-1:1;
+  const b=(angle-off)*m*Math.PI/180;       // clockwise from forward
+  return [cx+Math.sin(b)*mm*scale, cy-Math.cos(b)*mm*scale];
+}
+function draw(){
+  const W=cv.width,H=cv.height,d=window.devicePixelRatio||1;
+  ctx.clearRect(0,0,W,H);
+  const cx=W/2,cy=H/2,R=Math.min(W,H)/2-24*d,maxmm=(+$('range').value)*1000,scale=R/maxmm;
+  // rings
+  ctx.strokeStyle=css('--ring');ctx.fillStyle=css('--muted');ctx.lineWidth=1*d;ctx.font=`${11*d}px system-ui`;
+  const step=maxmm<=1000?250:maxmm<=3000?500:1000;
+  for(let r=step;r<=maxmm+1;r+=step){ctx.beginPath();ctx.arc(cx,cy,r*scale,0,2*Math.PI);ctx.stroke();
+    ctx.fillText((r/1000).toFixed(r%1000?2:0)+' m',cx+r*scale+4*d,cy-4*d)}
+  ctx.beginPath();ctx.moveTo(cx,cy-R);ctx.lineTo(cx,cy+R);ctx.moveTo(cx-R,cy);ctx.lineTo(cx+R,cy);ctx.stroke();
+  ctx.textAlign='center';ctx.fillText('FORWARD',cx,14*d);ctx.textAlign='start';
+  if(!last)return;
+  // blind sectors
+  ctx.strokeStyle=css('--blind');ctx.lineWidth=5*d;
+  for(const [a0,a1,w] of last.blind){
+    const off=+$('off').value,m=$('mirror').checked?-1:1;
+    let s=((a0-off)*m-90)*Math.PI/180,e=((a1+1-off)*m-90)*Math.PI/180;
+    if(m<0)[s,e]=[e,s];
+    ctx.beginPath();ctx.arc(cx,cy,R-2*d,s,e);ctx.stroke();
+  }
+  // points: older trail first, faded
+  const n=trail.length;
+  trail.forEach((scan,i)=>{
+    const age=n-1-i,alpha=age===0?1:Math.max(.08,.5-age*.05);
+    for(const [a,mm] of scan.points){
+      const own=mm<scan.self_mm;
+      if(mm>maxmm*1.05)continue;
+      const [x,y]=toXY(a,mm,cx,cy,scale);
+      ctx.globalAlpha=alpha;ctx.fillStyle=own?css('--own'):css('--pt');
+      ctx.fillRect(x-1.5*d,y-1.5*d,3*d,3*d);
+    }
+  });
+  ctx.globalAlpha=1;
+  // robot footprint (approximate) and lidar
+  const fw=200*scale,fl=260*scale;
+  ctx.strokeStyle=css('--robot');ctx.lineWidth=1.5*d;ctx.strokeRect(cx-fw/2,cy-fl/2,fw,fl);
+  ctx.beginPath();ctx.moveTo(cx,cy-fl/2-8*d);ctx.lineTo(cx-6*d,cy-fl/2+2*d);ctx.lineTo(cx+6*d,cy-fl/2+2*d);ctx.closePath();
+  ctx.fillStyle=css('--robot');ctx.fill();
+  ctx.beginPath();ctx.arc(cx,cy,3*d,0,2*Math.PI);ctx.fill();
+  // nearest
+  if(last.nearest&&last.nearest.mm<=maxmm){
+    const [x,y]=toXY(last.nearest.angle,last.nearest.mm,cx,cy,scale);
+    ctx.strokeStyle=css('--near');ctx.lineWidth=1.5*d;ctx.setLineDash([4*d,4*d]);
+    ctx.beginPath();ctx.moveTo(cx,cy);ctx.lineTo(x,y);ctx.stroke();ctx.setLineDash([]);
+    ctx.fillStyle=css('--near');ctx.beginPath();ctx.arc(x,y,5*d,0,2*Math.PI);ctx.fill();
+  }
+}
+function bearing(a){const off=+$('off').value,m=$('mirror').checked?-1:1;
+  let b=((a-off)*m)%360;if(b>180)b-=360;if(b<-180)b+=360;return b}
+function side(b){b=Math.round(b);if(Math.abs(b)<=2)return 'ahead';if(Math.abs(b)>=178)return 'behind';
+  return b<0?`${-b}° left`:`${b}° right`}
+function panel(s){
+  $('hz').textContent=s.hz?s.hz+' Hz':'–';$('np').textContent=s.points.length;
+  $('near').textContent=s.nearest?(s.nearest.mm/10).toFixed(1)+' cm, '+side(bearing(s.nearest.angle)):'–';
+  $('own').textContent=s.own_points;$('cnt').textContent=s.count;$('cfgoff').textContent='(config: '+s.offset+'°)';$('ownlbl').textContent=`Robot's own parts (under ${(s.self_mm/10).toFixed(0)} cm)`;
+  if(!s.blind.length){$('blind').innerHTML='<span class="ok">None — full 360° coverage</span>'}
+  else{$('blind').innerHTML=s.blind.map(([a,b,w])=>`<div class="warn">${w}° wide: ${side(bearing(a))} to ${side(bearing(b+1))}</div>`).join('')+
+    '<div style="color:var(--muted);margin-top:6px">Nothing came back from these angles. Either something on the robot is in the beam, or it faces an open doorway, glass, a mirror or something matt black.</div>'}
+  const info=s.info||{};$('info').innerHTML=Object.entries(info).map(([k,v])=>`<span>${k}</span><span>${v}</span>`).join('')+
+    `<span>resyncs</span><span>${s.resyncs}</span>`;
+  const e=$('err');if(s.error){e.style.display='block';e.textContent=s.error}else{e.style.display='none'}
+}
+async function poll(){
+  try{
+    if(!$('pause').checked){
+      const r=await fetch('/api/lidar/scan',{cache:'no-store'});const s=await r.json();
+      if(!last||s.count!==last.count){trail.push(s);const k=+$('trail').value;while(trail.length>k)trail.shift()}
+      last=s;panel(s);draw();
+    }
+  }catch(err){const e=$('err');e.style.display='block';e.textContent='Lost connection to the robot.'}
+  setTimeout(poll,120);
+}
+for(const id of ['off','range','mirror','trail'])$(id).addEventListener('input',()=>{
+  $('offv').textContent=$('off').value;$('trailv').textContent=$('trail').value;
+  store.set('off',$('off').value);store.set('range',$('range').value);store.set('mirror',$('mirror').checked?'1':'0');
+  const k=+$('trail').value;while(trail.length>k)trail.shift();draw()});
+$('offv').textContent=$('off').value;
+$('png').onclick=()=>{const a=document.createElement('a');a.download='lidar-'+Date.now()+'.png';a.href=cv.toDataURL('image/png');a.click()};
+$('json').onclick=()=>{if(!last)return;const a=document.createElement('a');a.download='scan-'+Date.now()+'.json';
+  a.href=URL.createObjectURL(new Blob([JSON.stringify(last)],{type:'application/json'}));a.click()};
+resize();poll();
+</script></body></html>

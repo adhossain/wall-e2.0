@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- Fixed scale: a pinch-zoom on a 10x4.5 cm screen moves the buttons out
+     from under the thumbs mid-drive. viewport-fit covers notched phones. -->
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#12140f">
+<title>RaspTank drive</title>
+<style>
+:root{
+  --ink:#12140f;
+  --panel:#1b1e18;
+  --rule:#343a2b;
+  --phosphor:#b9d94a;
+  --phosphor-dim:#6d7f36;
+  --alarm:#d9503d;
+  --muted:#8b9180;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;overflow:hidden}
+body{
+  background:var(--ink);color:var(--phosphor);
+  font:500 14px/1.2 ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+  /* Nothing here should ever scroll, select or show a callout. */
+  overscroll-behavior:none;touch-action:none;
+  user-select:none;-webkit-user-select:none;
+  -webkit-touch-callout:none;-webkit-tap-highlight-color:transparent;
+}
+
+/* Landscape is the driving grip: controls under each thumb, video between.
+   The layout is one flex row and the media query below re-stacks it. */
+#deck{
+  display:flex;align-items:stretch;gap:4px;
+  height:100%;width:100%;padding:4px;
+  padding-left:max(4px,env(safe-area-inset-left));
+  padding-right:max(4px,env(safe-area-inset-right));
+}
+.pad{display:flex;gap:4px;flex:0 0 32%}
+#screen{flex:1 1 auto;position:relative;min-width:0;
+  background:var(--panel);border:1px solid var(--rule);border-radius:3px;
+  display:flex;align-items:center;justify-content:center;overflow:hidden}
+#feed{max-width:100%;max-height:100%;display:block}
+#feed.dead{display:none}
+#noFeed{color:var(--muted);font-size:11px;text-align:center;padding:6px}
+
+button{
+  flex:1 1 0;min-width:0;
+  background:var(--panel);color:var(--phosphor);
+  border:1px solid var(--rule);border-radius:3px;
+  font-size:min(9vw,34px);line-height:1;
+  display:flex;align-items:center;justify-content:center;
+  touch-action:none;
+}
+/* .held, not :active -- :active lies on multi-touch, leaving a button lit
+   after its finger has gone while another is still down. */
+button.held{background:var(--phosphor);color:var(--ink);border-color:var(--phosphor)}
+
+/* Link state: a thin bar down the edge of the video, so it costs no rows. */
+#lamp{position:absolute;top:0;left:0;bottom:0;width:3px;background:var(--phosphor-dim)}
+#lamp.down{background:var(--alarm)}
+
+/* Cliff guard off. On a screen this small the warning has to take the
+   video's space to be seen at all, so it covers it. */
+#cliffWarn{display:none;position:absolute;inset:0;z-index:5;
+  align-items:center;justify-content:center;text-align:center;
+  padding:4px;font-size:min(4.2vw,15px);line-height:1.25;
+  color:#fff;background:var(--alarm);
+  animation:cliffflash 1s steps(1,end) infinite}
+#cliffWarn.on{display:flex}
+@keyframes cliffflash{50%{background:#3a1410;color:var(--alarm)}}
+
+/* Portrait: video on top, then steering, then throttle -- each pad stays a
+   row of two, which keeps the targets wide on a narrow screen. */
+@media (orientation:portrait){
+  #deck{flex-direction:column;gap:6px}
+  #screen{order:-1;flex:1 1 44%}
+  .pad{flex:1 1 0}
+}
+</style>
+</head>
+<body>
+
+<div id="deck">
+  <div class="pad" id="padSteer">
+    <button data-hold="left"     data-release="TS" aria-label="Steer left">&#9664;</button>
+    <button data-hold="right"    data-release="TS" aria-label="Steer right">&#9654;</button>
+  </div>
+
+  <div id="screen">
+    <span id="lamp"></span>
+    <img id="feed" alt="">
+    <span id="noFeed" hidden>no video</span>
+    <div id="cliffWarn" role="alert">&#9888; NO CLIFF GUARD<br>low battery</div>
+  </div>
+
+  <div class="pad" id="padDrive">
+    <button data-hold="forward"  data-release="DS" aria-label="Forward">&#9650;</button>
+    <button data-hold="backward" data-release="DS" aria-label="Backward">&#9660;</button>
+  </div>
+</div>
+
+<script>
+(() => {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+
+  // The firmware stops anything not refreshed within 1.5 s, so a held
+  // button has to keep saying so. 500 ms leaves room for a slow link.
+  const HOLD_REPEAT_MS = 500;
+  let failures = 0;
+
+  async function send(command){
+    try{
+      const response = await fetch("/api/command?c=" + encodeURIComponent(command));
+      await response.json();
+      failures = 0;
+      $("lamp").classList.remove("down");
+    }catch(err){
+      if(++failures > 2) $("lamp").classList.add("down");
+    }
+  }
+
+  // One axis per pair of buttons. Holding forward AND left must drive a
+  // turn, so the pairs are independent -- but within a pair, releasing one
+  // while the other is still down has to resume that one, not send the
+  // stop. Hence a stack per axis rather than a flag per button.
+  function axis(release){
+    const held = [];           // [{command, button}], most recent last
+    let timer = null;
+    function update(){
+      clearInterval(timer);
+      timer = null;
+      const top = held[held.length - 1];
+      if(top){
+        send(top.command);
+        timer = setInterval(() => send(top.command), HOLD_REPEAT_MS);
+      }else{
+        send(release);
+      }
+    }
+    return {
+      press(entry){
+        if(held.some((h) => h.button === entry.button)) return;
+        held.push(entry);
+        entry.button.classList.add("held");
+        update();
+      },
+      lift(button){
+        const i = held.findIndex((h) => h.button === button);
+        if(i < 0) return;
+        held.splice(i, 1);
+        button.classList.remove("held");
+        update();
+      },
+      clear(){ while(held.length) this.lift(held[held.length - 1].button); }
+    };
+  }
+
+  const axes = [];
+  document.querySelectorAll(".pad").forEach((pad) => {
+    const buttons = [...pad.querySelectorAll("button")];
+    const group = axis(buttons[0].dataset.release);
+    axes.push(group);
+    buttons.forEach((button) => {
+      const entry = {command: button.dataset.hold, button};
+      button.addEventListener("pointerdown", (event) => {
+        event.preventDefault();
+        // Capture so a thumb that slides off the button still releases it
+        // here, instead of the press sticking until the watchdog fires.
+        button.setPointerCapture(event.pointerId);
+        group.press(entry);
+      });
+      const lift = () => group.lift(button);
+      button.addEventListener("pointerup", lift);
+      button.addEventListener("pointercancel", lift);
+      button.addEventListener("lostpointercapture", lift);
+      button.addEventListener("contextmenu", (e) => e.preventDefault());
+    });
+  });
+
+  // Anything that takes the screen away -- a call, the lock button, the app
+  // switcher -- must not leave the car driving.
+  const stopAll = () => axes.forEach((a) => a.clear());
+  addEventListener("blur", stopAll);
+  addEventListener("pagehide", stopAll);
+  document.addEventListener("visibilitychange", () => {
+    if(document.hidden) stopAll();
+  });
+
+  // The cliff guard switches itself off on a flat pack, so this page has to
+  // say so even though it otherwise only sends. Two seconds is often enough
+  // for a warning the driver acts on by stopping, not by swerving.
+  async function pollGuard(){
+    try{
+      const data = await (await fetch("/api/telemetry")).json();
+      const cliff = data.cliff || {};
+      $("cliffWarn").classList.toggle("on", Boolean(cliff.bypassed));
+    }catch(err){ /* the lamp already shows a dead link */ }
+  }
+  pollGuard();
+  setInterval(pollGuard, 2000);
+
+  // Video. A cache-busting start means a reconnect does not replay the old
+  // stream; a failure swaps in the placeholder and retries slowly.
+  const feed = $("feed"), noFeed = $("noFeed");
+  function startFeed(){
+    feed.classList.remove("dead");
+    noFeed.hidden = true;
+    feed.src = "/video_feed?t=" + Date.now();
+  }
+  feed.addEventListener("error", () => {
+    feed.classList.add("dead");
+    noFeed.hidden = false;
+    setTimeout(startFeed, 4000);
+  });
+  startFeed();
+})();
+</script>
+</body>
+</html>

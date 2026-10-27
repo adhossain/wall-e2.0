@@ -1,0 +1,1571 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#12140f">
+<title>RaspTank console</title>
+<style>
+:root{
+  --ink:#12140f;
+  --panel:#1b1e18;
+  --panel-2:#232720;
+  --rule:#343a2b;
+  --phosphor:#b9d94a;
+  --phosphor-dim:#6d7f36;
+  --amber:#e8a33d;
+  --alarm:#d9503d;
+  --paper:#d9ddc9;
+  --muted:#8b9180;
+  --mono:ui-monospace,"SF Mono","Cascadia Mono","JetBrains Mono",Menlo,Consolas,monospace;
+  --radius:3px;
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0}
+body{
+  background:var(--ink);
+  color:var(--paper);
+  font-family:var(--mono);
+  font-size:13px;
+  line-height:1.45;
+  -webkit-text-size-adjust:100%;
+  padding:14px;
+  /* faint silkscreen grid, the way a bench panel is printed */
+  background-image:linear-gradient(rgba(185,217,74,.026) 1px,transparent 1px),
+                   linear-gradient(90deg,rgba(185,217,74,.026) 1px,transparent 1px);
+  background-size:22px 22px;
+}
+h1,h2{margin:0;font-weight:600}
+
+/* ---------- masthead ---------- */
+.masthead{
+  display:flex;align-items:baseline;gap:14px;flex-wrap:wrap;
+  border-bottom:1px solid var(--rule);padding-bottom:10px;margin-bottom:14px;
+}
+.masthead h1{font-size:15px;letter-spacing:.22em;text-transform:uppercase}
+.masthead .sub{color:var(--muted);letter-spacing:.12em;font-size:11px;text-transform:uppercase}
+.link-state{margin-left:auto;display:flex;align-items:center;gap:7px;font-size:11px;
+  letter-spacing:.12em;text-transform:uppercase;color:var(--muted)}
+.lamp{width:8px;height:8px;border-radius:50%;background:var(--phosphor);
+  box-shadow:0 0 7px var(--phosphor)}
+.lamp.down{background:var(--alarm);box-shadow:0 0 7px var(--alarm)}
+
+/* ---------- layout ---------- */
+.deck{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(300px,1fr);gap:14px;align-items:start}
+@media(max-width:900px){.deck{grid-template-columns:1fr}}
+
+.bay{background:var(--panel);border:1px solid var(--rule);border-radius:var(--radius)}
+.bay + .bay{margin-top:12px}
+.bay > h2{
+  font-size:10.5px;letter-spacing:.2em;text-transform:uppercase;color:var(--phosphor-dim);
+  padding:9px 12px;border-bottom:1px solid var(--rule);
+}
+.bay > .body{padding:12px}
+
+/* ---------- viewport ---------- */
+.viewport{position:relative;background:#000;border:1px solid var(--rule);border-radius:var(--radius);
+  overflow:hidden;aspect-ratio:4/3}
+.viewport img{width:100%;height:100%;object-fit:contain;display:block}
+.viewport .void{position:absolute;inset:0;display:grid;place-items:center;
+  color:var(--muted);text-align:center;padding:20px;font-size:12px}
+.overlay{position:absolute;left:0;right:0;bottom:0;display:flex;gap:12px;flex-wrap:wrap;
+  padding:6px 10px;background:linear-gradient(transparent,rgba(0,0,0,.78));
+  font-size:11px;letter-spacing:.08em;color:var(--phosphor)}
+
+/* ---------- readout strip: the signature element ---------- */
+.readout{
+  display:grid;grid-template-columns:repeat(auto-fit,minmax(96px,1fr));
+  border:1px solid var(--rule);border-radius:var(--radius);overflow:hidden;
+  background:var(--panel-2);margin-top:12px;
+}
+.cell{padding:8px 10px;border-right:1px solid var(--rule);border-bottom:1px solid var(--rule)}
+.cell .k{font-size:9.5px;letter-spacing:.18em;text-transform:uppercase;color:var(--muted)}
+.cell .v{font-size:19px;line-height:1.25;color:var(--phosphor);font-variant-numeric:tabular-nums}
+.cell .v small{font-size:11px;color:var(--phosphor-dim);margin-left:2px}
+.cell.warn .v{color:var(--amber)}
+.cell.alarm .v{color:var(--alarm)}
+.gauge{height:3px;background:#2c3126;margin-top:6px;border-radius:2px;overflow:hidden}
+.gauge span{display:block;height:100%;width:0;background:var(--phosphor);transition:width .4s ease}
+.cell.warn .gauge span{background:var(--amber)}
+.cell.alarm .gauge span{background:var(--alarm)}
+
+/* ---------- controls ---------- */
+button{
+  font:inherit;color:var(--paper);background:var(--panel-2);
+  border:1px solid var(--rule);border-top-color:#3f4635;
+  border-radius:var(--radius);padding:9px 10px;cursor:pointer;
+  letter-spacing:.06em;text-align:center;user-select:none;-webkit-user-select:none;
+  -webkit-tap-highlight-color:transparent;touch-action:manipulation;
+}
+button:hover{border-color:var(--phosphor-dim)}
+button:focus-visible{outline:2px solid var(--phosphor);outline-offset:2px}
+button:active,button.held{background:var(--phosphor);color:var(--ink);border-color:var(--phosphor)}
+button.on{background:var(--phosphor-dim);color:var(--ink);border-color:var(--phosphor-dim)}
+button.danger{border-color:#6a3128;color:#f0b3a8}
+button.danger:active{background:var(--alarm);color:#fff;border-color:var(--alarm)}
+button[disabled]{opacity:.35;cursor:not-allowed}
+
+.row{display:flex;gap:7px;flex-wrap:wrap}
+.row > button{flex:1 1 auto;min-width:72px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:7px}
+.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:7px}
+
+/* drive pad: steering bar on the left, throttle on the right, so a phone
+   can be held in both hands like an RC transmitter */
+.drivepad{display:grid;grid-template-columns:1fr 96px;gap:10px;align-items:stretch}
+.throttle{display:grid;grid-template-rows:1fr auto 1fr;gap:7px}
+.throttle button{font-size:17px;padding:14px 0}
+.steer{position:relative;min-height:150px;border:1px solid var(--rule);border-radius:var(--radius);
+  background:var(--panel-2);touch-action:none;user-select:none;-webkit-user-select:none;
+  -webkit-tap-highlight-color:transparent;cursor:grab;display:flex;flex-direction:column;
+  justify-content:center;padding:0 14px}
+.steer:focus-visible{outline:2px solid var(--phosphor);outline-offset:2px}
+.steer.held{cursor:grabbing;border-color:var(--phosphor-dim)}
+.steer-track{position:relative;height:10px;border-radius:5px;background:#2c3126;margin:0 22px}
+.steer-mid{position:absolute;left:50%;top:-9px;bottom:-9px;width:1px;background:var(--muted)}
+.steer-knob{position:absolute;top:50%;left:50%;width:44px;height:44px;margin:-22px 0 0 -22px;
+  border-radius:50%;background:var(--phosphor-dim);border:2px solid var(--phosphor);
+  transition:left .18s ease-out}
+.steer.held .steer-knob{transition:none;background:var(--phosphor)}
+.steer-labels{display:flex;justify-content:space-between;margin-top:26px;font-size:10.5px;
+  letter-spacing:.14em;text-transform:uppercase;color:var(--muted)}
+.steer-labels output{color:var(--phosphor);font-variant-numeric:tabular-nums}
+.steer-hint{position:absolute;top:9px;left:0;right:0;text-align:center;font-size:10px;
+  letter-spacing:.16em;text-transform:uppercase;color:var(--muted)}
+
+.stack{display:flex;flex-direction:column;gap:7px}
+.pair{display:grid;grid-template-columns:auto 1fr 1fr;gap:7px;align-items:center}
+.pair .lbl{font-size:10.5px;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);min-width:44px}
+
+/* sliders */
+.slider{display:grid;grid-template-columns:auto 1fr auto;gap:10px;align-items:center;margin:9px 0}
+.slider .lbl{font-size:10.5px;letter-spacing:.14em;text-transform:uppercase;color:var(--muted)}
+.slider output{color:var(--phosphor);font-variant-numeric:tabular-nums;min-width:42px;text-align:right}
+input[type=range]{-webkit-appearance:none;appearance:none;background:transparent;width:100%;margin:0}
+input[type=range]::-webkit-slider-runnable-track{height:3px;background:#2c3126;border-radius:2px}
+input[type=range]::-moz-range-track{height:3px;background:#2c3126;border-radius:2px}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:15px;height:15px;
+  border-radius:50%;background:var(--phosphor);margin-top:-6px;cursor:pointer}
+input[type=range]::-moz-range-thumb{width:15px;height:15px;border:0;border-radius:50%;
+  background:var(--phosphor);cursor:pointer}
+input[type=color]{width:100%;height:34px;background:var(--panel-2);border:1px solid var(--rule);
+  border-radius:var(--radius);padding:2px;cursor:pointer}
+
+/* misc */
+.note{font-size:11px;color:var(--muted);margin:8px 0 0}
+.tag{display:inline-block;font-size:10px;letter-spacing:.14em;text-transform:uppercase;
+  color:var(--muted);border:1px solid var(--rule);border-radius:2px;padding:1px 5px}
+.log{font-size:11px;color:var(--amber);min-height:1.4em;margin-top:8px}
+details{border-top:1px solid var(--rule);margin-top:10px;padding-top:9px}
+details > summary{cursor:pointer;font-size:10.5px;letter-spacing:.18em;text-transform:uppercase;
+  color:var(--phosphor-dim);list-style:none}
+details > summary::-webkit-details-marker{display:none}
+details > summary::before{content:"+ ";}
+details[open] > summary::before{content:"– ";}
+details .inner{padding-top:10px}
+.sensors{display:flex;gap:5px;align-items:center}
+
+/* hardware check list */
+.hwrow{display:grid;grid-template-columns:auto 1fr;gap:9px;align-items:baseline;
+  padding:4px 0;border-bottom:1px solid var(--rule);font-size:11.5px}
+.hwrow:last-child{border-bottom:none}
+.hwrow .mark{font-size:10px;letter-spacing:.12em;text-transform:uppercase;
+  min-width:62px;text-align:center;border:1px solid var(--rule);border-radius:2px;padding:1px 0}
+.hwrow.pass .mark{color:var(--phosphor);border-color:var(--phosphor-dim)}
+.hwrow.fail .mark{color:var(--alarm);border-color:var(--alarm)}
+.hwrow .what{color:var(--paper)}
+.hwrow .why{color:var(--muted);font-size:11px}
+
+/* Wi-Fi network list */
+.netrow{display:grid;grid-template-columns:1fr auto auto;gap:7px;align-items:center;
+  padding:5px 0;border-bottom:1px solid var(--rule)}
+.netrow:last-child{border-bottom:0}
+.netrow .ssid{font-size:11.5px;color:var(--paper);overflow:hidden;text-overflow:ellipsis;
+  white-space:nowrap}
+.netrow .sig{font-size:10.5px;color:var(--muted);font-variant-numeric:tabular-nums}
+.netrow button{padding:4px 9px;font-size:11px}
+.netlist{max-height:210px;overflow-y:auto;border:1px solid var(--rule);
+  border-radius:var(--radius);padding:0 9px;background:var(--panel-2);margin-top:9px}
+input[type=text],input[type=password]{font:inherit;width:100%;padding:8px 9px;
+  color:var(--paper);background:var(--panel-2);border:1px solid var(--rule);
+  border-radius:var(--radius)}
+input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosphor);
+  outline-offset:1px}
+.apbanner{border:1px solid var(--amber);border-radius:var(--radius);padding:9px 10px;
+  margin-bottom:11px;font-size:11.5px;color:var(--amber)}
+
+/* IR mapping rows */
+.irrow{display:grid;grid-template-columns:1fr auto auto auto;gap:7px;align-items:center}
+.irrow .name{font-size:11.5px;color:var(--paper)}
+.irrow .code{font-size:11px;color:var(--phosphor);font-variant-numeric:tabular-nums;
+  min-width:58px;text-align:right}
+.irrow .code.empty{color:var(--muted)}
+.irrow button{padding:5px 9px;font-size:11px;min-width:58px}
+.irrow.listening{outline:1px solid var(--amber);outline-offset:3px;border-radius:2px}
+.irrow.listening .code{color:var(--amber)}
+/* Cliff guard off: this has to be impossible to miss, so it flashes and
+   sits above everything. Kept flashing even under prefers-reduced-motion --
+   the car has no fall protection and that outranks the preference. */
+#cliffWarn{display:none;position:sticky;top:0;z-index:40;
+  border:2px solid var(--alarm);border-radius:var(--radius);
+  padding:9px 11px;margin-bottom:10px;text-align:center;
+  font-size:12.5px;letter-spacing:.1em;text-transform:uppercase;
+  color:#fff;background:var(--alarm);animation:cliffflash 1s steps(1,end) infinite}
+#cliffWarn.on{display:block}
+@keyframes cliffflash{50%{background:#3a1410;color:var(--alarm)}}
+
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+
+<div id="cliffWarn" role="alert"></div>
+
+<header class="masthead">
+  <h1>RaspTank</h1>
+  <span class="sub">Robot HAT V3 &middot; Pi 4</span>
+  <span class="link-state"><span class="lamp" id="lamp"></span><span id="linkText">linking</span></span>
+</header>
+
+<div class="deck">
+
+  <!-- ============ left column ============ -->
+  <div>
+    <div class="viewport">
+      <img id="feed" alt="Live camera view">
+      <div class="void" id="feedVoid" hidden></div>
+      <div class="overlay">
+        <span id="ovMode">mode manual</span>
+        <span id="ovFps">— fps</span>
+        <span id="ovDrive">idle</span>
+      </div>
+    </div>
+
+    <div class="readout" id="readout">
+      <div class="cell" id="cBat"><div class="k">Battery</div><div class="v">—<small>V</small></div>
+        <div class="gauge"><span></span></div></div>
+      <div class="cell" id="cDist"><div class="k">Range</div><div class="v">—<small>cm</small></div></div>
+      <div class="cell" id="cSpeed"><div class="k">Speed</div><div class="v">—<small>%</small></div></div>
+      <div class="cell" id="cTemp"><div class="k">CPU temp</div><div class="v">—<small>&deg;C</small></div></div>
+      <div class="cell" id="cLoad"><div class="k">CPU load</div><div class="v">—<small>%</small></div></div>
+      <div class="cell" id="cTilt"><div class="k">Pitch</div><div class="v">—<small>&deg;</small></div></div>
+      <div class="cell" id="cUp"><div class="k">Uptime</div><div class="v">—</div></div>
+      <div class="cell" id="cIr"><div class="k">IR key</div><div class="v">—</div></div>
+    </div>
+
+    <div class="bay">
+      <h2>Drive</h2>
+      <div class="body">
+        <div class="drivepad">
+          <div class="steer" id="steer" role="slider" tabindex="0" aria-label="Steering"
+               aria-valuemin="-100" aria-valuemax="100" aria-valuenow="0" aria-valuetext="straight">
+            <span class="steer-hint">Steering &middot; drag, let go to centre</span>
+            <div class="steer-track"><span class="steer-mid"></span><span class="steer-knob" id="steerKnob"></span></div>
+            <div class="steer-labels"><span>&#9664; Left</span><output id="steerOut">straight</output><span>Right &#9654;</span></div>
+          </div>
+          <div class="throttle">
+            <button data-hold="forward" data-release="DS" aria-label="Forward">&#9650;</button>
+            <button class="danger" data-tap="stop">STOP</button>
+            <button data-hold="backward" data-release="DS" aria-label="Backward">&#9660;</button>
+          </div>
+        </div>
+        <div class="slider">
+          <span class="lbl">Speed</span>
+          <input type="range" id="speed" min="10" max="100" step="5" value="55">
+          <output id="speedOut">55</output>
+        </div>
+        <div class="row">
+          <button data-tap="coast">Release brakes</button>
+          <button data-tap="cliffReset">Reset cliff latch</button>
+        </div>
+
+        <details id="steerCalBox">
+          <summary>Calibrate steering</summary>
+          <div class="inner">
+            <p class="note" style="margin-top:0">The wheels follow each slider as you move it, and the car stops first.
+              Set <b>Centre</b> until they point straight. Set each lock just short of where the servo strains or buzzes &mdash;
+              holding it against a stop can reset the Pi. If <b>Left lock</b> turns the wheels right, swap the two lock values.</p>
+            <div class="slider"><span class="lbl">Centre</span>
+              <input type="range" id="calCenter" data-cal="center" min="1300" max="2000" step="5" value="1650">
+              <output id="calCenterOut">—</output></div>
+            <div class="slider"><span class="lbl">Left lock</span>
+              <input type="range" id="calLeft" data-cal="left" min="900" max="2100" step="10" value="1900">
+              <output id="calLeftOut">—</output></div>
+            <div class="slider"><span class="lbl">Right lock</span>
+              <input type="range" id="calRight" data-cal="right" min="900" max="2100" step="10" value="1400">
+              <output id="calRightOut">—</output></div>
+            <div class="row">
+              <button id="calSave">Save</button>
+              <button id="calRevert">Revert to saved</button>
+              <button data-tap="TS">Centre wheels</button>
+            </div>
+          </div>
+        </details>
+        <p class="note">Keyboard: &uarr; &darr; drive, &larr; &rarr; steer (straightens when released), hold both to drive a turn. W A S D do the same. I J K L aim the camera, space stops everything.</p>
+      </div>
+    </div>
+
+    <div class="bay">
+      <h2>Camera</h2>
+      <div class="body">
+        <div class="stack">
+          <div class="pair"><span class="lbl">Pan</span>
+            <button data-hold="lookleft" data-release="LRstop">Left</button>
+            <button data-hold="lookright" data-release="LRstop">Right</button></div>
+          <div class="pair"><span class="lbl">Tilt</span>
+            <button data-hold="up" data-release="UDstop">Up</button>
+            <button data-hold="down" data-release="UDstop">Down</button></div>
+        </div>
+        <div class="row" style="margin-top:9px">
+          <button data-tap="home">Return to home pose</button>
+        </div>
+        <div id="servoReadout" class="note"></div>
+
+        <details>
+          <summary>Trim the home pose</summary>
+          <div class="inner" id="trimBox">
+            <p class="note" style="margin-top:0">Nudge pan and tilt until the camera looks straight ahead, then save. Values survive a reboot.</p>
+            <div class="row" style="margin-top:9px">
+              <button data-tap="trim_save">Save trim</button>
+              <button class="danger" data-tap="trim_reset">Reset to 90&deg;</button>
+            </div>
+          </div>
+        </details>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ right column ============ -->
+  <div>
+    <div class="bay">
+      <h2>Autonomy</h2>
+      <div class="body">
+        <div class="grid2">
+          <button data-mode="avoid">Avoid obstacles</button>
+          <button data-mode="keepDistance">Hold distance</button>
+          <button data-mode="steady">Steady camera</button>
+          <button data-mode="findColor">Track colour</button>
+          <button data-mode="motionGet">Watch for motion</button>
+          <button data-mode="trackObject">Follow object</button>
+          <button data-mode="CVFL">Follow line (camera)</button>
+        </div>
+        <div class="row" style="margin-top:7px">
+          <button class="danger" data-tap="stopCV">End autonomy</button>
+        </div>
+
+        <div id="trackBox" hidden style="margin-top:9px">
+          <p class="note" style="margin-top:0">
+            Point the robot at the object and press <b>Lock centre</b>, or tap it
+            in the video. Works best on something distinctly coloured.
+          </p>
+          <div class="row" style="margin-bottom:7px">
+            <button data-tap="trackCentre">Lock centre</button>
+          </div>
+          <div class="grid3">
+            <button data-tap="trackFollowOn">Follow</button>
+            <button data-tap="trackFollowOff">Watch only</button>
+            <button data-tap="trackClear">Clear</button>
+          </div>
+        </div>
+        <div class="sensors" style="margin-top:10px">
+          <span class="lbl" style="font-size:10.5px;letter-spacing:.14em;text-transform:uppercase;color:var(--muted)">Behaviour</span>
+          <span class="tag" id="behaviourDetail">idle</span>
+        </div>
+
+        <details>
+          <summary>Camera line settings</summary>
+          <div class="inner">
+            <div class="slider"><span class="lbl">Threshold</span>
+              <input type="range" id="thresh" min="20" max="220" value="80">
+              <output id="threshOut">80</output></div>
+            <div class="slider"><span class="lbl">Row 1</span>
+              <input type="range" id="row1" min="0" max="479" value="440">
+              <output id="row1Out">440</output></div>
+            <div class="slider"><span class="lbl">Row 2</span>
+              <input type="range" id="row2" min="0" max="479" value="380">
+              <output id="row2Out">380</output></div>
+            <div class="row">
+              <button data-tap="CVFLColorSet 255">Follow white</button>
+              <button data-tap="CVFLColorSet 0">Follow black</button>
+            </div>
+            <div class="row" style="margin-top:7px">
+              <button data-tap="cvDriveOn">Motors on</button>
+              <button data-tap="cvDriveOff">Look only</button>
+            </div>
+          </div>
+        </details>
+      </div>
+    </div>
+
+    <div class="bay">
+      <h2>Mapping</h2>
+      <div class="body">
+        <p class="note" style="margin-top:0" id="mapLidar">Lidar: checking…</p>
+        <div class="row">
+          <a href="/lidar" target="_blank" style="flex:1 1 auto"><button style="width:100%">Open lidar view</button></a>
+        </div>
+        <div class="row" style="margin-top:7px">
+          <button data-tap="mapRecordStart">Start recording</button>
+          <button class="danger" data-tap="mapRecordStop">Stop recording</button>
+        </div>
+        <p class="note" id="mapState">Not recording.</p>
+        <p class="note" style="margin-top:4px">Drive slowly through every room, pause at doorways, and finish where you started.</p>
+        <div id="mapRuns" class="note"></div>
+      </div>
+    </div>
+
+    <div class="bay">
+      <h2>Lights and sound</h2>
+      <div class="body">
+        <div class="grid3">
+          <button data-tap="lights_breathe">Breathe</button>
+          <button data-tap="police">Police</button>
+          <button data-tap="lights_rainbow">Rainbow</button>
+          <button data-tap="lights_flow">Flow</button>
+          <button data-tap="lights_off">Off</button>
+          <button id="colourApply">Set colour</button>
+        </div>
+        <div class="slider" style="margin-top:10px">
+          <span class="lbl">Colour</span>
+          <input type="color" id="colour" value="#3c8cff">
+          <output>&nbsp;</output>
+        </div>
+        <div class="slider">
+          <span class="lbl">Bright</span>
+          <input type="range" id="bright" min="0" max="255" value="130">
+          <output id="brightOut">130</output>
+        </div>
+        <div class="grid3" style="margin-top:4px">
+          <button data-tap="beep">Beep</button>
+          <button data-tap="song">Tune</button>
+          <button data-tap="mute">Silence</button>
+        </div>
+        <div class="row" style="margin-top:10px">
+          <button id="tankTalk">Tank Talk</button>
+          <button id="tankSpeaker">Tank Speaker</button>
+        </div>
+        <label class="note" style="display:block;margin-top:6px">
+          <input type="checkbox" id="duplexMute">
+          Mute tank mic while talking
+        </label>
+        <div class="slider">
+          <span class="lbl">Volume</span>
+          <input type="range" id="tankVol" min="0" max="100" value="80">
+          <output id="tankVolOut">80</output>
+        </div>
+        <div class="slider">
+          <span class="lbl">Audio</span>
+          <output id="audioState">idle</output>
+        </div>
+      </div>
+    </div>
+
+    <div class="bay">
+      <h2>Remote control</h2>
+      <div class="body">
+        <p class="note" id="irStatus" style="margin-top:0">checking receiver…</p>
+        <div class="row">
+          <button id="irConfigure">Configure buttons</button>
+        </div>
+
+        <div id="irPanel" hidden>
+          <p class="note" id="irHint">
+            Press <b>Learn</b> next to an action, then press the button on your remote.
+            The robot stays still while you do this.
+          </p>
+          <div id="irRows" class="stack" style="margin-top:10px"></div>
+          <div class="row" style="margin-top:9px">
+            <button id="irSave">Save to robot</button>
+            <button id="irCancel">Cancel</button>
+            <button class="danger" id="irReset">Reset all</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="bay">
+      <h2>Network</h2>
+      <div class="body">
+        <div class="apbanner" id="apBanner" hidden></div>
+        <p class="note" id="wifiStatus" style="margin-top:0">checking…</p>
+
+        <div class="grid3" style="margin-top:9px">
+          <button data-wmode="auto"   id="wmAuto">Auto</button>
+          <button data-wmode="ap"     id="wmAp">Own AP</button>
+          <button data-wmode="client" id="wmClient">Wi-Fi only</button>
+        </div>
+        <p class="note" id="wifiModeHint"></p>
+
+        <div class="row" style="margin-top:7px">
+          <button id="wifiOpen">Change network</button>
+        </div>
+
+        <div id="wifiPanel" hidden>
+          <div class="row" style="margin-top:9px">
+            <button id="wifiScan">Scan for networks</button>
+          </div>
+          <div class="netlist" id="netList"></div>
+
+          <div id="joinBox" hidden style="margin-top:10px">
+            <p class="note" id="joinFor" style="margin-top:0"></p>
+            <input type="password" id="wifiPass" placeholder="Network password"
+                   autocomplete="off" spellcheck="false">
+            <div class="row" style="margin-top:7px">
+              <button id="joinGo">Join</button>
+              <button id="joinCancel">Cancel</button>
+            </div>
+            <p class="note">Joining takes the robot off this access point. If it
+              works, reconnect your device to your normal Wi-Fi.</p>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="bay">
+      <h2>Diagnostics</h2>
+      <div class="body">
+        <div class="row">
+          <button data-tap="i2c_scan">Scan I2C</button>
+          <button data-tap="imu_calibrate">Level IMU</button>
+          <button id="healthBtn">Check hardware</button>
+        </div>
+        <div id="healthList"></div>
+        <div class="log" id="log"></div>
+        <p class="note" id="meta"></p>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  const log = $("log");
+  let failures = 0;
+
+  function say(text){ log.textContent = text; }
+
+  async function send(command){
+    try{
+      const response = await fetch("/api/command?c=" + encodeURIComponent(command));
+      const result = await response.json();
+      if(result.status === "error"){ say(result.message || "command rejected"); }
+      else if(result.devices){ say("I2C: " + result.devices.join("  ")); }
+      else if(result.saved){ say("Trim saved."); }
+      return result;
+    }catch(err){
+      say("Lost the link to the robot.");
+      return null;
+    }
+  }
+
+  /* ---------- hold / tap buttons ---------- */
+  // A held command is resent while held. The robot stops anything not
+  // refreshed within COMMAND_WATCHDOG_SECONDS (1.5 s), so one send per press
+  // stopped every hold after a moment. 500 ms leaves room for a slow link.
+  const HOLD_REPEAT_MS = 500;
+  function repeatWhileHeld(command){
+    send(command);
+    return setInterval(() => send(command), HOLD_REPEAT_MS);
+  }
+
+  document.querySelectorAll("[data-hold]").forEach((button) => {
+    let timer = null;
+    const press = (event) => {
+      event.preventDefault();
+      button.classList.add("held");
+      clearInterval(timer);
+      timer = repeatWhileHeld(button.dataset.hold);
+    };
+    const release = () => {
+      if(!button.classList.contains("held")) return;
+      button.classList.remove("held");
+      clearInterval(timer);
+      timer = null;
+      send(button.dataset.release);
+    };
+    button.addEventListener("pointerdown", press);
+    button.addEventListener("pointerup", release);
+    button.addEventListener("pointerleave", release);
+    button.addEventListener("pointercancel", release);
+  });
+
+  /* ---------- steering bar ---------- */
+  // Drag the knob: left of centre steers left. The position is sent as a
+  // fraction of full lock ("steer 0.40"), at most every STEER_SEND_MS while
+  // it moves and every HOLD_REPEAT_MS while held still, so the watchdog
+  // stays fed. Letting go springs it back and centres the wheels.
+  const steerPad = $("steer"), steerKnob = $("steerKnob"), steerOut = $("steerOut");
+  const STEER_SEND_MS = 80, STEER_DEADZONE = 0.06;
+  let steerValue = 0, steerRepeat = null, steerPending = null, steerSentAt = 0;
+
+  function showSteer(value){
+    steerKnob.style.left = (50 - value * 50) + "%";
+    const text = value ? `${value > 0 ? "left" : "right"} ${Math.round(Math.abs(value) * 100)}%` : "straight";
+    steerOut.textContent = text;
+    steerPad.setAttribute("aria-valuenow", String(Math.round(-value * 100)));
+    steerPad.setAttribute("aria-valuetext", text);
+  }
+  function sendSteer(){
+    clearTimeout(steerPending);
+    steerPending = null;
+    steerSentAt = performance.now();
+    send("steer " + steerValue.toFixed(2));
+  }
+  function steerTo(value){
+    value = Math.max(-1, Math.min(1, value));
+    if(Math.abs(value) < STEER_DEADZONE) value = 0;
+    if(value === steerValue) return;
+    steerValue = value;
+    showSteer(value);
+    const wait = STEER_SEND_MS - (performance.now() - steerSentAt);
+    if(wait <= 0) sendSteer();
+    else if(!steerPending) steerPending = setTimeout(sendSteer, wait);
+  }
+  function steerFromPointer(event){
+    const box = steerPad.getBoundingClientRect();
+    const half = Math.max(1, box.width / 2 - 36);      // knob reaches full lock before the edge
+    return ((box.left + box.width / 2) - event.clientX) / half;
+  }
+  function steerRelease(){
+    if(!steerPad.classList.contains("held")) return;
+    steerPad.classList.remove("held");
+    clearInterval(steerRepeat);
+    steerRepeat = null;
+    steerValue = 0;
+    showSteer(0);
+    sendSteer();
+  }
+  steerPad.addEventListener("pointerdown", (event) => {
+    event.preventDefault();
+    steerPad.setPointerCapture(event.pointerId);
+    steerPad.classList.add("held");
+    steerTo(steerFromPointer(event));
+    clearInterval(steerRepeat);
+    steerRepeat = setInterval(() => send("steer " + steerValue.toFixed(2)), HOLD_REPEAT_MS);
+  });
+  steerPad.addEventListener("pointermove", (event) => {
+    if(steerPad.hasPointerCapture(event.pointerId)) steerTo(steerFromPointer(event));
+  });
+  steerPad.addEventListener("pointerup", steerRelease);
+  steerPad.addEventListener("pointercancel", steerRelease);
+  steerPad.addEventListener("lostpointercapture", steerRelease);
+  showSteer(0);
+
+  document.querySelectorAll("[data-tap]").forEach((button) => {
+    button.addEventListener("click", () => send(button.dataset.tap));
+  });
+
+  document.querySelectorAll("[data-mode]").forEach((button) => {
+    button.addEventListener("click", () => send(button.dataset.mode));
+  });
+
+  /* ---------- sliders ---------- */
+  function bindSlider(id, outId, build, live){
+    const input = $(id), output = $(outId);
+    const show = () => { output.textContent = input.value; };
+    input.addEventListener("input", () => { show(); if(live) send(build(input.value)); });
+    input.addEventListener("change", () => send(build(input.value)));
+    show();
+  }
+  bindSlider("speed","speedOut", (v) => "wsB " + v);
+  bindSlider("bright","brightOut", (v) => "brightness " + v);
+  bindSlider("thresh","threshOut", (v) => "CVFLSP " + v);
+  bindSlider("row1","row1Out", (v) => "CVFLL1 " + v);
+  bindSlider("row2","row2Out", (v) => "CVFLL2 " + v);
+
+  $("colourApply").addEventListener("click", () => {
+    const hex = $("colour").value;
+    const r = parseInt(hex.slice(1,3),16), g = parseInt(hex.slice(3,5),16), b = parseInt(hex.slice(5,7),16);
+    send(`lights_solid ${r} ${g} ${b}`);
+  });
+
+  /* ---------- trim rows, built from the servo list ---------- */
+  let trimBuilt = false;
+  function buildTrim(homes){
+    if(trimBuilt) return;
+    const names = {2:"pan",4:"tilt"};
+    const box = $("trimBox");
+    Object.keys(homes).sort().forEach((channel) => {
+      const row = document.createElement("div");
+      row.className = "pair";
+      row.innerHTML = `<span class="lbl">${names[channel] || channel}</span>`;
+      const minus = document.createElement("button");
+      minus.textContent = "−1°";
+      minus.addEventListener("click", () => send("SiLeft " + channel));
+      const plus = document.createElement("button");
+      plus.textContent = "+1°";
+      plus.addEventListener("click", () => send("SiRight " + channel));
+      row.append(minus, plus);
+      box.insertBefore(row, box.querySelector(".row"));
+    });
+    trimBuilt = true;
+  }
+
+  /* ---------- steering calibration ---------- */
+  // Sliders send "steerCal <which> <us>" while they move (throttled like the
+  // steering bar). A value the robot rejects -- say a lock dragged past the
+  // centre -- snaps the slider back to the last accepted one.
+  const calSliders = {center: $("calCenter"), left: $("calLeft"), right: $("calRight")};
+  const calOutputs = {center: $("calCenterOut"), left: $("calLeftOut"), right: $("calRightOut")};
+  let calGood = null, calTimers = {};
+  function showCal(cal){
+    if(!cal || cal.center_us == null) return;
+    calGood = cal;
+    [["center", cal.center_us], ["left", cal.left_lock_us], ["right", cal.right_lock_us]].forEach(([key, us]) => {
+      calSliders[key].value = us;
+      calOutputs[key].textContent = us + " µs";
+    });
+  }
+  async function sendCal(key){
+    calTimers[key] = null;
+    const result = await send(`steerCal ${key} ${calSliders[key].value}`);
+    if(result && result.status === "ok") showCal(result.steering);
+    else showCal(calGood);
+  }
+  Object.entries(calSliders).forEach(([key, slider]) => {
+    slider.addEventListener("input", () => {
+      calOutputs[key].textContent = slider.value + " µs";
+      if(!calTimers[key]) calTimers[key] = setTimeout(() => sendCal(key), STEER_SEND_MS);
+    });
+    slider.addEventListener("change", () => { clearTimeout(calTimers[key]); sendCal(key); });
+  });
+  $("calSave").addEventListener("click", async () => {
+    const result = await send("steerCalSave");
+    if(result && result.status === "ok") say("Steering calibration saved.");
+  });
+  $("calRevert").addEventListener("click", async () => {
+    const result = await send("steerCalRevert");
+    if(result && result.status === "ok"){ showCal(result.steering); say("Steering back to the saved calibration."); }
+  });
+
+  /* ---------- keyboard ---------- */
+  // Throttle and steering are separate axes so they combine: up + left
+  // drives a left turn. Each axis follows the most recent key still held,
+  // and letting go of every key on it sends its release -- DS stops the
+  // wheels, TS straightens the steering.
+  function keyAxis(commands, release, onChange){
+    const held = [];
+    let timer = null;
+    function update(){
+      clearInterval(timer);
+      timer = null;
+      const code = held[held.length - 1];
+      if(code){ timer = repeatWhileHeld(commands[code]); }
+      else { send(release); }
+      if(onChange) onChange(code ? commands[code] : null);
+    }
+    return {
+      has: (code) => code in commands,
+      down(code){ if(held.includes(code)) return; held.push(code); update(); },
+      up(code){ const i = held.indexOf(code); if(i < 0) return; held.splice(i, 1); update(); },
+      clear(){ if(held.length){ held.length = 0; update(); } }
+    };
+  }
+  const throttleKeys = keyAxis(
+    {ArrowUp:"forward", KeyW:"forward", ArrowDown:"backward", KeyS:"backward"}, "DS");
+  const steerKeys = keyAxis(
+    {ArrowLeft:"left", KeyA:"left", ArrowRight:"right", KeyD:"right"}, "TS",
+    (command) => showSteer(command === "left" ? 1 : command === "right" ? -1 : 0));
+  const axes = [throttleKeys, steerKeys];
+
+  const cameraKeys = {
+    KeyI:["up","UDstop"], KeyK:["down","UDstop"],
+    KeyJ:["lookleft","LRstop"], KeyL:["lookright","LRstop"]
+  };
+  const down = new Map();       // camera key code -> repeat timer
+  addEventListener("keydown", (event) => {
+    if(event.target.matches("input,textarea,select")) return;
+    if(event.code === "Space"){ event.preventDefault(); send("stop"); return; }
+    const axis = axes.find((a) => a.has(event.code));
+    if(axis){ event.preventDefault(); if(!event.repeat) axis.down(event.code); return; }
+    const pair = cameraKeys[event.code];
+    if(!pair || down.has(event.code)) return;
+    event.preventDefault();
+    down.set(event.code, repeatWhileHeld(pair[0]));
+  });
+  addEventListener("keyup", (event) => {
+    const axis = axes.find((a) => a.has(event.code));
+    if(axis){ axis.up(event.code); return; }
+    const pair = cameraKeys[event.code];
+    if(!pair || !down.has(event.code)) return;
+    clearInterval(down.get(event.code));
+    down.delete(event.code);
+    send(pair[1]);
+  });
+  addEventListener("blur", () => {
+    axes.forEach((a) => a.clear());
+    down.forEach((timer, code) => { clearInterval(timer); send(cameraKeys[code][1]); });
+    down.clear();
+  });
+
+  /* ---------- video ---------- */
+  const feed = $("feed"), feedVoid = $("feedVoid");
+  feed.src = "/video_feed?t=" + Date.now();
+  feed.addEventListener("error", () => {
+    feed.hidden = true; feedVoid.hidden = false;
+    feedVoid.textContent = "No video. Check the ribbon cable, then run: rasptank-selftest";
+    setTimeout(() => { feed.hidden = false; feedVoid.hidden = true;
+      feed.src = "/video_feed?t=" + Date.now(); }, 8000);
+  });
+
+  /* ---------- tap the video to pick a tracking target ---------- */
+  feed.style.cursor = "crosshair";
+  feed.addEventListener("click", async (event) => {
+    const box = feed.getBoundingClientRect();
+    // The stream is letterboxed by object-fit: contain, so map the click
+    // back through the displayed image area rather than the element box.
+    const scale = Math.min(box.width / 640, box.height / 480);
+    const shownW = 640 * scale, shownH = 480 * scale;
+    const offX = (box.width - shownW) / 2, offY = (box.height - shownH) / 2;
+    const x = (event.clientX - box.left - offX) / shownW;
+    const y = (event.clientY - box.top - offY) / shownH;
+    if(x < 0 || x > 1 || y < 0 || y > 1) return;
+    try{
+      await fetch("/api/command", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({title: "trackSelect", data: {x, y}}),
+      });
+      say("Tracking that object.");
+    }catch(err){ say("Could not set the target."); }
+  });
+
+  /* ---------- health ---------- */
+  $("healthBtn").addEventListener("click", async () => {
+    const box = $("healthList");
+    box.textContent = "";
+    say("Checking hardware…");
+    try{
+      const health = await (await fetch("/api/health")).json();
+      (health.items || []).forEach((item) => {
+        const row = document.createElement("div");
+        row.className = "hwrow " + (item.ok ? "pass" : "fail");
+        const mark = document.createElement("span");
+        mark.className = "mark";
+        mark.textContent = item.ok ? "Checked" : "Failed";
+        const what = document.createElement("span");
+        what.className = "what";
+        what.textContent = item.name;
+        if(item.detail){
+          const why = document.createElement("span");
+          why.className = "why";
+          why.textContent = "  " + item.detail;
+          what.appendChild(why);
+        }
+        row.append(mark, what);
+        box.appendChild(row);
+      });
+      say(`${health.passed} of ${health.total} checked` +
+          (health.ok ? "." : " — see the failures above."));
+    }catch(err){ say("Could not reach the robot."); }
+  });
+
+  /* ---------- IR remote configuration ---------- */
+  const ir = {
+    open: false,
+    listening: null,      // action currently waiting for a button
+    draft: {},            // action -> code string, edited locally until saved
+    actions: [],
+    labels: {},
+    abort: null,
+  };
+
+  async function irLoad(){
+    const state = await (await fetch("/api/ir/state")).json();
+    ir.actions = state.actions || [];
+    ir.labels = state.labels || {};
+    ir.draft = {};
+    // server gives code -> action; the editor works action -> code
+    Object.entries(state.keymap || {}).forEach(([code, action]) => {
+      ir.draft[action] = code;
+    });
+    return state;
+  }
+
+  function irRender(){
+    const box = $("irRows");
+    box.textContent = "";
+    ir.actions.forEach((action) => {
+      const row = document.createElement("div");
+      row.className = "irrow";
+      if(ir.listening === action) row.classList.add("listening");
+
+      const name = document.createElement("span");
+      name.className = "name";
+      name.textContent = ir.labels[action] || action;
+
+      const code = document.createElement("span");
+      const assigned = ir.draft[action];
+      code.className = "code" + (assigned ? "" : " empty");
+      code.textContent = ir.listening === action ? "press…" : (assigned || "—");
+
+      const learn = document.createElement("button");
+      learn.textContent = ir.listening === action ? "cancel" : "Learn";
+      learn.addEventListener("click", () => {
+        if(ir.listening === action) irStopListening();
+        else irListen(action);
+      });
+
+      const clear = document.createElement("button");
+      clear.textContent = "Clear";
+      clear.disabled = !assigned;
+      clear.addEventListener("click", () => {
+        delete ir.draft[action];
+        irRender();
+      });
+
+      row.append(name, code, learn, clear);
+      box.append(row);
+    });
+  }
+
+  async function irSetLearning(enabled){
+    try{
+      await fetch("/api/ir/learning", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({enabled}),
+      });
+    }catch(err){ /* non-fatal */ }
+  }
+
+  async function irListen(action){
+    irStopListening(true);
+    ir.listening = action;
+    irRender();
+    await irSetLearning(true);
+
+    const controller = new AbortController();
+    ir.abort = controller;
+    let baseline = null;
+    const deadline = Date.now() + 12000;
+
+    while(ir.listening === action && Date.now() < deadline){
+      try{
+        const state = await (await fetch("/api/ir/state", {signal: controller.signal})).json();
+        if(baseline === null){ baseline = state.press_id; }
+        else if(state.press_id !== baseline && state.last_code){
+          const code = state.last_code;
+          // a code already used elsewhere moves to this action
+          Object.keys(ir.draft).forEach((other) => {
+            if(ir.draft[other] === code && other !== action) delete ir.draft[other];
+          });
+          ir.draft[action] = code;
+          ir.listening = null;
+          ir.abort = null;
+          await irSetLearning(false);
+          irRender();
+          say(`${ir.labels[action] || action} → ${code}`);
+          return;
+        }
+      }catch(err){
+        if(err.name === "AbortError") return;
+      }
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    if(ir.listening === action){
+      irStopListening();
+      say("No button detected — try again, pointing at the HAT.");
+    }
+  }
+
+  function irStopListening(silent){
+    if(ir.abort){ ir.abort.abort(); ir.abort = null; }
+    ir.listening = null;
+    irSetLearning(false);
+    if(!silent) irRender();
+  }
+
+  $("irConfigure").addEventListener("click", async () => {
+    ir.open = !ir.open;
+    $("irPanel").hidden = !ir.open;
+    $("irConfigure").textContent = ir.open ? "Close" : "Configure buttons";
+    if(ir.open){
+      await irLoad();
+      irRender();
+    }else{
+      irStopListening(true);
+    }
+  });
+
+  $("irSave").addEventListener("click", async () => {
+    irStopListening(true);
+    const keymap = {};
+    Object.entries(ir.draft).forEach(([action, code]) => { keymap[code] = action; });
+    try{
+      const res = await (await fetch("/api/ir/keymap", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({keymap}),
+      })).json();
+      say(res.status === "ok"
+        ? `Saved ${res.saved} button${res.saved === 1 ? "" : "s"} to the robot.`
+        : (res.message || "Could not save."));
+    }catch(err){ say("Could not reach the robot."); }
+  });
+
+  $("irCancel").addEventListener("click", async () => {
+    irStopListening(true);
+    await irLoad();
+    irRender();
+    say("Changes discarded.");
+  });
+
+  $("irReset").addEventListener("click", async () => {
+    irStopListening(true);
+    try{
+      await fetch("/api/ir/keymap", {method: "DELETE"});
+      await irLoad();
+      irRender();
+      say("Remote mapping reset to defaults.");
+    }catch(err){ say("Could not reach the robot."); }
+  });
+
+  /* ---------- Wi-Fi ---------- */
+  const wifi = { open:false, target:null };
+
+  const WMODE_HINT = {
+    auto: "Joins a known network when one is in range, otherwise runs its own access point.",
+    ap: "Always runs its own access point — quickest for outdoors.",
+    client: "Wi-Fi only. No access point, even with no network in range.",
+  };
+
+  document.querySelectorAll("[data-wmode]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const mode = button.dataset.wmode;
+      try{
+        const res = await (await fetch("/api/wifi/mode", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({mode}),
+        })).json();
+        say(res.status === "ok" ? "Wi-Fi mode: " + mode : "Could not change mode.");
+      }catch(err){
+        // Switching to AP drops the current connection; that is expected.
+        say("Mode change sent. If the robot switched networks, reconnect.");
+      }
+    });
+  });
+
+  function netRow(entry, saved){
+    const row = document.createElement("div");
+    row.className = "netrow";
+    const name = document.createElement("span");
+    name.className = "ssid";
+    name.textContent = entry.ssid + (entry.secure ? "" : "  (open)");
+    const sig = document.createElement("span");
+    sig.className = "sig";
+    sig.textContent = entry.signal ? entry.signal + "%" : "";
+    const join = document.createElement("button");
+    join.textContent = saved ? "Rejoin" : "Join";
+    join.addEventListener("click", () => {
+      wifi.target = entry;
+      $("joinFor").textContent = "Connecting to " + entry.ssid;
+      $("wifiPass").value = "";
+      $("wifiPass").parentElement.hidden = false;
+      $("joinBox").hidden = false;
+      $("wifiPass").hidden = !entry.secure;
+      if(entry.secure) $("wifiPass").focus();
+    });
+    row.append(name, sig, join);
+    return row;
+  }
+
+  async function wifiScan(){
+    const list = $("netList");
+    list.textContent = "";
+    const busy = document.createElement("p");
+    busy.className = "note";
+    busy.textContent = "Scanning…";
+    list.append(busy);
+    try{
+      const [scan, status] = await Promise.all([
+        (await fetch("/api/wifi/scan")).json(),
+        (await fetch("/api/wifi/status")).json(),
+      ]);
+      const saved = new Set(status.saved || []);
+      list.textContent = "";
+      const nets = scan.networks || [];
+      if(!nets.length){
+        const none = document.createElement("p");
+        none.className = "note";
+        none.textContent = "No networks found. Try scanning again.";
+        list.append(none);
+        return;
+      }
+      nets.forEach((n) => list.append(netRow(n, saved.has(n.ssid))));
+    }catch(err){
+      list.textContent = "";
+      say("Could not scan for networks.");
+    }
+  }
+
+  $("wifiOpen").addEventListener("click", async () => {
+    wifi.open = !wifi.open;
+    $("wifiPanel").hidden = !wifi.open;
+    $("wifiOpen").textContent = wifi.open ? "Close" : "Change network";
+    if(wifi.open) wifiScan();
+  });
+
+  $("wifiScan").addEventListener("click", wifiScan);
+  $("joinCancel").addEventListener("click", () => {
+    $("joinBox").hidden = true;
+    wifi.target = null;
+  });
+
+  $("joinGo").addEventListener("click", async () => {
+    if(!wifi.target) return;
+    const ssid = wifi.target.ssid;
+    const password = $("wifiPass").value;
+    say("Joining " + ssid + "…");
+    $("joinGo").disabled = true;
+    try{
+      const res = await (await fetch("/api/wifi/connect", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ssid, password}),
+      })).json();
+      say(res.status === "ok"
+        ? "Connected to " + ssid + ". Reconnect your device to your normal Wi-Fi."
+        : "Could not join: " + (res.message || "unknown error"));
+      if(res.status === "ok"){ $("joinBox").hidden = true; wifi.target = null; }
+    }catch(err){
+      // Losing the connection here is expected: the robot left the AP.
+      say("Connection attempt sent. If it worked, the robot has left this network.");
+    }finally{
+      $("joinGo").disabled = false;
+      $("wifiPass").value = "";
+    }
+  });
+
+  /* ---------- telemetry ---------- */
+  function setCell(id, value, unit, level){
+    const cell = $(id);
+    cell.querySelector(".v").innerHTML = value + (unit ? `<small>${unit}</small>` : "");
+    cell.classList.toggle("warn", level === "warn");
+    cell.classList.toggle("alarm", level === "alarm");
+  }
+
+  function clock(seconds){
+    const s = Math.floor(seconds);
+    const h = Math.floor(s/3600), m = Math.floor((s%3600)/60);
+    return h ? `${h}h${String(m).padStart(2,"0")}` : `${m}m${String(s%60).padStart(2,"0")}`;
+  }
+
+  async function poll(){
+    try{
+      const data = await (await fetch("/api/telemetry")).json();
+      failures = 0;
+      $("lamp").classList.remove("down");
+      $("linkText").textContent = "connected";
+
+      const battery = data.battery || {};
+      const level = battery.percent <= 15 ? "alarm" : (battery.percent <= 35 ? "warn" : null);
+      setCell("cBat", (battery.voltage ?? 0).toFixed(2), "V", level);
+      $("cBat").querySelector(".gauge span").style.width = (battery.percent || 0) + "%";
+
+      setCell("cDist", data.distance == null ? "—" : Math.round(data.distance), "cm",
+              data.distance != null && data.distance < 15 ? "warn" : null);
+      setCell("cSpeed", data.speed, "%");
+      setCell("cTemp", (data.cpu_temp || 0).toFixed(1), "°C", data.cpu_temp > 75 ? "warn" : null);
+      setCell("cLoad", Math.round(data.cpu || 0), "%");
+      const imu = data.imu || {};
+      setCell("cTilt", imu.available ? imu.pitch.toFixed(1) : "—", imu.available ? "°" : "");
+      setCell("cUp", clock(data.uptime || 0), "");
+      const ir_ = data.ir || {};
+      setCell("cIr", ir_.available ? (ir_.last_code || "—") : "off", "");
+
+      const irStatus = $("irStatus");
+      if(!ir_.available){
+        irStatus.textContent = "Receiver unavailable: " + (ir_.error || "unknown");
+        $("irConfigure").disabled = true;
+      }else if(ir.listening){
+        irStatus.textContent = "Waiting for a button press…";
+      }else{
+        const mapped = Object.keys(ir.draft).length;
+        irStatus.textContent = ir.open
+          ? `${mapped} action${mapped === 1 ? "" : "s"} mapped`
+          : `Receiver ready. Last key: ${ir_.last_action || "none yet"}`;
+      }
+
+      const camera = data.camera || {};
+      $("trackBox").hidden = camera.mode !== "trackObject";
+      if(camera.mode === "trackObject"){
+        $("behaviourDetail").textContent = camera.cv_error
+          ? camera.cv_error
+          : (camera.track_locked
+              ? (camera.track_follow ? "locked · following" : "locked · watching")
+              : "aim and press Lock centre, or tap the object");
+      }
+      $("ovFps").textContent = camera.available ? `${camera.fps} fps` : "no camera";
+      $("ovMode").textContent = "mode " + (data.mode === "none" ? "manual" : data.mode);
+
+      const net = data.wifi || {};
+      const banner = $("apBanner");
+      if(net.ap_active){
+        banner.hidden = false;
+        const pw = net.ap_secured
+          ? ` · password ${net.ap_password}`
+          : " · open, no password";
+        banner.textContent = `Access point "${net.ap_ssid}"${pw} · `
+          + `http://${net.ap_address}:5000`;
+      }else{
+        banner.hidden = true;
+      }
+      document.querySelectorAll("[data-wmode]").forEach((b) => {
+        b.classList.toggle("on", b.dataset.wmode === net.wanted);
+      });
+      $("wifiModeHint").textContent = WMODE_HINT[net.wanted] || "";
+      $("wifiStatus").textContent = !net.available
+        ? "Wi-Fi control unavailable (nmcli missing)"
+        : (net.detail || "—");
+
+      const cliff = data.cliff || {};
+      const warn = $("cliffWarn");
+      warn.classList.toggle("on", Boolean(cliff.bypassed || cliff.latched));
+      if(cliff.latched && !cliff.bypassed){
+        warn.textContent = cliff.detected
+          ? "\u26a0 CLIFF AHEAD \u2014 forward is blocked. Reverse away from the edge."
+          : "\u26a0 Cliff latch held \u2014 forward is blocked. Reverse a few cm, "
+            + "or press Reset cliff latch below.";
+      }else if(cliff.bypassed){
+        const v = cliff.battery_v;
+        // Hysteresis: it trips below min and only returns at the higher
+        // restore mark, so once the pack rebounds a little the old wording
+        // claimed "7.06 V below 7 V", which is simply false.
+        const why = (v != null && v < cliff.min_battery_v)
+          ? `battery ${v} V, below ${cliff.min_battery_v} V`
+          : `battery ${v ?? "?"} V \u2014 guard returns at ${cliff.restore_battery_v} V`;
+        warn.textContent = `\u26a0 Cliff guard OFF \u2014 ${why}. No fall protection. Charge it.`;
+      }
+
+      const motorState = data.motors || {};
+      const steerDeg = Math.round(motorState.steer_deg || 0);
+      const steerText = steerDeg ? `  steer ${Math.abs(steerDeg)}° ${steerDeg > 0 ? "L" : "R"}` : "";
+      $("ovDrive").textContent = (motorState.left || motorState.right)
+        ? `L ${Math.round(motorState.left)}  R ${Math.round(motorState.right)}${steerText}`
+        : (steerText ? steerText.trim() : "idle");
+      if(motorState.refused){ $("ovDrive").textContent += `  · ${motorState.refused}`; }
+      const ranger = data.ranger || {};
+      if(!ranger.healthy && ranger.fault){
+        setCell("cDist", "fault", "warn");
+      }
+      $("behaviourDetail").textContent =
+        (data.behaviour && data.behaviour.detail) || "idle";
+
+      const servos = data.servos || {};
+      $("servoReadout").textContent = Object.entries(servos)
+        .map(([name, angle]) => `${name} ${angle}°`).join("   ");
+      buildTrim(data.servo_home || {});
+      if(!calGood) showCal(data.steering);
+
+      document.querySelectorAll("[data-mode]").forEach((button) => {
+        button.classList.toggle("on", button.dataset.mode === data.mode);
+      });
+
+      $("meta").textContent = `${data.ip}  ·  RAM ${Math.round(data.ram)}%  ·  LEDs ${(data.leds||{}).mode||"?"}`;
+      if(data.last_event) say(data.last_event);
+    }catch(err){
+      if(++failures > 2){
+        $("lamp").classList.add("down");
+        $("linkText").textContent = "no link";
+      }
+    }
+  }
+  poll();
+  setInterval(poll, 600);
+})();
+
+/* ---- two-way audio -------------------------------------------------- */
+/* Tank Talk   : listen to the tank's mic
+   Tank Speaker: talk through the tank's speaker
+
+   Both run at 16 kHz mono; the Pi 4 converts to and from the DA7212's
+   48 kHz stereo. The mic stream is scheduled through Web Audio rather
+   than an <audio> element because raw PCM has no container an <audio>
+   tag can parse.                                                        */
+
+const AUDIO_RATE = 16000;
+const SEND_MS = 200;               // one POST per 200 ms of speech
+
+let listenCtx = null, listenAbort = null, playHead = 0;
+
+/* Read the checkbox every time rather than caching it when talking starts:
+   caching meant unticking it mid-call did nothing until Tank Speaker was
+   toggled off and on again. */
+function tankMicMuted() {
+  const box = document.getElementById("duplexMute");
+  return Boolean(talkCtx) && Boolean(box && box.checked);
+}
+
+/* Both directions are independent, so the status has to show both. */
+function refreshAudioState() {
+  const parts = [];
+  if (listenCtx) parts.push("listening");
+  if (talkCtx) parts.push("talking");
+  audioState(parts.length ? parts.join(" + ") : "idle");
+}
+let talkCtx = null, talkStream = null, talkNode = null, talkBuf = [];
+
+function audioState(text) {
+  const el = document.getElementById("audioState");
+  if (el) el.textContent = text;
+}
+
+/* ---- listen --------------------------------------------------------- */
+async function startListening() {
+  listenCtx = new AudioContext({ sampleRate: AUDIO_RATE });
+  await listenCtx.resume();
+  playHead = listenCtx.currentTime + 0.2;   // jitter buffer
+  listenAbort = new AbortController();
+
+  let response;
+  try {
+    response = await fetch("/api/audio/mic", { signal: listenAbort.signal });
+  } catch (err) {
+    audioState("mic failed");
+    stopListening();
+    return;
+  }
+  if (!response.ok) {
+    audioState("mic unavailable");
+    stopListening();
+    return;
+  }
+
+  refreshAudioState();
+  const reader = response.body.getReader();
+  let tail = new Uint8Array(0);
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+
+      /* carry an odd trailing byte into the next chunk: a 16-bit sample
+         split across a network read would otherwise decode as noise */
+      let bytes = new Uint8Array(tail.length + value.length);
+      bytes.set(tail, 0);
+      bytes.set(value, tail.length);
+      const usable = bytes.length - (bytes.length % 2);
+      tail = bytes.slice(usable);
+      if (!usable) continue;
+
+      /* while the operator is talking, keep draining the stream but stop
+         playing it: otherwise the tank's own speaker comes straight back
+         through its mic a few centimetres away */
+      if (tankMicMuted()) { playHead = listenCtx.currentTime + 0.1; continue; }
+
+      const pcm = new Int16Array(bytes.buffer.slice(0, usable));
+      const frame = listenCtx.createBuffer(1, pcm.length, AUDIO_RATE);
+      const channel = frame.getChannelData(0);
+      for (let i = 0; i < pcm.length; i++) channel[i] = pcm[i] / 32768;
+
+      const source = listenCtx.createBufferSource();
+      source.buffer = frame;
+      source.connect(listenCtx.destination);
+
+      /* if the network stalled and playHead fell behind, skip forward
+         rather than playing an ever-growing backlog late */
+      if (playHead < listenCtx.currentTime) {
+        playHead = listenCtx.currentTime + 0.1;
+      }
+      source.start(playHead);
+      playHead += frame.duration;
+    }
+  } catch (err) {
+    if (err.name !== "AbortError") audioState("mic dropped");
+  }
+}
+
+function stopListening() {
+  if (listenAbort) { listenAbort.abort(); listenAbort = null; }
+  if (listenCtx) { listenCtx.close(); listenCtx = null; }
+  playHead = 0;
+}
+
+/* ---- talk ----------------------------------------------------------- */
+async function startTalking() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    audioState("mic needs https");
+    return false;
+  }
+  try {
+    talkStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true,
+               autoGainControl: true },
+    });
+  } catch (err) {
+    audioState(err.name === "NotAllowedError" ? "mic denied" : "no mic");
+    return false;
+  }
+
+  talkCtx = new AudioContext({ sampleRate: AUDIO_RATE });
+  await talkCtx.resume();
+  const source = talkCtx.createMediaStreamSource(talkStream);
+
+  /* ScriptProcessorNode is deprecated in favour of AudioWorklet, but it
+     needs no separate module file and works in every current browser.
+     Worth revisiting if it ever actually stops working.                 */
+  talkNode = talkCtx.createScriptProcessor(4096, 1, 1);
+  talkBuf = [];
+
+  talkNode.onaudioprocess = (event) => {
+    const input = event.inputBuffer.getChannelData(0);
+    const pcm = new Int16Array(input.length);
+    for (let i = 0; i < input.length; i++) {
+      const s = Math.max(-1, Math.min(1, input[i]));
+      pcm[i] = s < 0 ? s * 32768 : s * 32767;
+    }
+    talkBuf.push(pcm);
+  };
+
+  source.connect(talkNode);
+  /* a ScriptProcessor only fires while connected to a destination; a
+     zero-gain node keeps it running without the operator hearing
+     themselves twice */
+  const silent = talkCtx.createGain();
+  silent.gain.value = 0;
+  talkNode.connect(silent);
+  silent.connect(talkCtx.destination);
+
+  refreshAudioState();
+  flushTalk();
+  return true;
+}
+
+async function flushTalk() {
+  while (talkCtx) {
+    await new Promise((resolve) => setTimeout(resolve, SEND_MS));
+    if (!talkCtx || !talkBuf.length) continue;
+
+    const chunks = talkBuf;
+    talkBuf = [];
+    let total = 0;
+    for (const c of chunks) total += c.length;
+    const merged = new Int16Array(total);
+    let offset = 0;
+    for (const c of chunks) { merged.set(c, offset); offset += c.length; }
+
+    try {
+      await fetch("/api/audio/speaker", {
+        method: "POST",
+        headers: { "Content-Type": "application/octet-stream" },
+        body: merged.buffer,
+      });
+    } catch (err) {
+      audioState("speaker dropped");
+    }
+  }
+}
+
+function stopTalking() {
+  if (talkNode) { talkNode.disconnect(); talkNode.onaudioprocess = null; talkNode = null; }
+  if (talkStream) { talkStream.getTracks().forEach((t) => t.stop()); talkStream = null; }
+  if (talkCtx) { talkCtx.close(); talkCtx = null; }
+  talkBuf = [];
+}
+
+/* ---- buttons -------------------------------------------------------- */
+document.getElementById("tankTalk").addEventListener("click", (event) => {
+  const button = event.currentTarget;
+  const next = !button.classList.contains("on");
+  button.classList.toggle("on", next);
+  if (next) startListening();
+  else { stopListening(); refreshAudioState(); }
+});
+
+document.getElementById("tankSpeaker").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  const next = !button.classList.contains("on");
+  if (next) {
+    const ok = await startTalking();
+    button.classList.toggle("on", ok);
+  } else {
+    button.classList.remove("on");
+    stopTalking();
+    refreshAudioState();
+  }
+});
+
+/* ---- speaker volume -------------------------------------------------- */
+/* The mixer lives on the Zero, so this goes browser -> Pi 4 -> Zero ->
+   amixer. Slider drags fire continuously; sending every one would queue up
+   dozens of amixer calls on a single-core ARMv6, so the last value wins
+   after a short pause. */
+let volTimer = null;
+
+async function loadVolume() {
+  try {
+    const response = await fetch("/api/audio/volume");
+    if (!response.ok) return;
+    const data = await response.json();
+    if (typeof data.percent === "number") {
+      document.getElementById("tankVol").value = data.percent;
+      document.getElementById("tankVolOut").textContent = data.percent;
+    }
+  } catch (err) { /* Zero not up yet; the slider keeps its default */ }
+}
+
+document.getElementById("tankVol").addEventListener("input", (event) => {
+  const percent = Number(event.target.value);
+  document.getElementById("tankVolOut").textContent = percent;
+  clearTimeout(volTimer);
+  volTimer = setTimeout(async () => {
+    try {
+      await fetch("/api/audio/volume", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ percent }),
+      });
+    } catch (err) {
+      audioState("volume failed");
+    }
+  }, 200);
+});
+
+loadVolume();
+
+
+/* ---- mapping panel -------------------------------------------------- */
+async function refreshMapping() {
+  try {
+    const [t, m] = await Promise.all([
+      fetch("/api/telemetry").then((r) => r.json()),
+      fetch("/api/maps").then((r) => r.json()),
+    ]);
+    const l = t.lidar || {};
+    document.getElementById("mapLidar").textContent = l.available
+      ? `Lidar: ${l.rate_hz} Hz, ${l.points} points per turn`
+      : `Lidar: ${l.fault || "not available"}`;
+    const rec = m.recorder || {};
+    let text = "Not recording.";
+    if (rec.recording) {
+      text = `Recording ${rec.file}: ${Math.round(rec.seconds)} s, ${rec.scans} scans, ${rec.mb} MB`;
+      if (rec.gaps) text += `, ${rec.gaps} missed`;
+      if (rec.tilted) text += `, ${rec.tilted} tilted`;
+    } else if (rec.error) {
+      text = rec.error;
+    }
+    document.getElementById("mapState").textContent = text;
+    const runs = m.runs || [];
+    const box = document.getElementById("mapRuns");
+    box.textContent = "";
+    runs.slice(0, 5).forEach((run) => {
+      const a = document.createElement("a");
+      a.href = `/api/maps/${encodeURIComponent(run.name)}/log.jsonl`;
+      a.textContent = `Download ${run.name} (${run.mb} MB)`;
+      a.style.display = "block";
+      box.appendChild(a);
+    });
+  } catch (err) { /* robot unreachable; the main link indicator already says so */ }
+}
+refreshMapping();
+setInterval(refreshMapping, 2000);
+
+window.addEventListener("beforeunload", () => { stopListening(); stopTalking(); });
+</script>
+</body>
+</html>
