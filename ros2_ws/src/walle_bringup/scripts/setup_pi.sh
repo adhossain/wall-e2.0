@@ -73,8 +73,12 @@ if systemctl list-unit-files 2>/dev/null | grep -q '^rasptank.service'; then
 fi
 
 step "Building the workspace"
+# ROS's setup scripts read unset variables, which `set -u` turns into a
+# fatal error -- so relax it just for the source.
+set +u
 # shellcheck disable=SC1091
 source /opt/ros/jazzy/setup.bash
+set -u
 (cd "$WS" && colcon build --symlink-install)
 ok "built $WS"
 

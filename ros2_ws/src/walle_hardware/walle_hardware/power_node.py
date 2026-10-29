@@ -76,6 +76,8 @@ DEFAULTS = {
     "status_hz": 2.0,
 }
 
+BATTERY_ABSENT_V = 1.0
+
 
 class PowerNode(Node):
     def __init__(self) -> None:
@@ -96,6 +98,7 @@ class PowerNode(Node):
         self.samples: deque[float] = deque(maxlen=9)
         self.voltage = 0.0
         self.percent = 0
+        self.present = False
         self.low = False
         # cliff
         self.cliff_voltage = math.nan
@@ -164,18 +167,27 @@ class PowerNode(Node):
         span = self.p.battery_full_v - self.p.battery_empty_v
         self.percent = int(max(0, min(100, round((self.voltage - self.p.battery_empty_v)
                                                  / span * 100.0))))
-        self.low = self.voltage < self.p.battery_warn_v
+        # Under a volt is not a flat 2S pack, it is no pack: a divider with
+        # nothing on it, or a floating input on the bench. Treating it as
+        # "low" would sound the alarm every minute and -- worse -- switch the
+        # cliff guard OFF as if the battery had sagged.
+        self.present = self.voltage >= BATTERY_ABSENT_V
+        self.low = self.present and self.voltage < self.p.battery_warn_v
         self._update_bypass()
 
         msg = BatteryState()
         msg.header.stamp = self.get_clock().now().to_msg()
         msg.voltage = float(self.voltage)
         msg.percentage = self.percent / 100.0
-        msg.present = True
+        msg.present = self.present
         msg.power_supply_technology = BatteryState.POWER_SUPPLY_TECHNOLOGY_LION
         msg.power_supply_status = BatteryState.POWER_SUPPLY_STATUS_DISCHARGING
-        msg.power_supply_health = (BatteryState.POWER_SUPPLY_HEALTH_DEAD if self.low
-                                   else BatteryState.POWER_SUPPLY_HEALTH_GOOD)
+        if not self.present:
+            msg.power_supply_health = BatteryState.POWER_SUPPLY_HEALTH_UNKNOWN
+        elif self.low:
+            msg.power_supply_health = BatteryState.POWER_SUPPLY_HEALTH_DEAD
+        else:
+            msg.power_supply_health = BatteryState.POWER_SUPPLY_HEALTH_GOOD
         msg.design_capacity = math.nan
         msg.capacity = math.nan
         msg.charge = math.nan
@@ -184,7 +196,10 @@ class PowerNode(Node):
         self.battery_pub.publish(msg)
 
     def _update_bypass(self) -> None:
-        if not self.voltage:
+        if not self.present:
+            if self.bypassed:
+                self.bypassed = False
+                self.get_logger().warning("battery reading lost: cliff guard back ON")
             return                      # no battery reading: leave the guard on
         if not self.bypassed and self.voltage < self.p.cliff_min_battery_v:
             self.bypassed = True
@@ -265,8 +280,9 @@ class PowerNode(Node):
 
     def _publish_status(self) -> None:
         status = {
-            "battery": {"available": self.adc.available, "voltage": round(self.voltage, 2),
-                        "percent": self.percent, "low": self.low},
+            "battery": {"available": self.adc.available, "present": self.present,
+                        "voltage": round(self.voltage, 2) if self.present else 0.0,
+                        "percent": self.percent if self.present else 0, "low": self.low},
             "cliff": {"enabled": self.p.cliff_enabled, "bypassed": self.bypassed,
                       "battery_v": round(self.voltage, 2) if self.voltage else None,
                       "min_battery_v": self.p.cliff_min_battery_v,
