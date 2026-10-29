@@ -1,0 +1,18 @@
+# Prefer apt for all of these -- see README. This file exists for the venv
+# fallback path in install.sh and for non-Raspberry-Pi development.
+#
+#   sudo apt install python3-flask python3-numpy python3-pil python3-psutil \
+#                    python3-gpiozero python3-lgpio python3-spidev \
+#                    python3-picamera2 python3-opencv python3-smbus2
+#
+# Not listed as pip requirements because they must come from apt on a Pi:
+#   picamera2, opencv (python3-opencv), lgpio
+
+flask>=3.0
+smbus2>=0.4
+spidev>=3.6
+numpy>=1.26
+pillow>=10.0
+psutil>=5.9
+gpiozero>=2.0
+websockets>=12.0   # optional: legacy :8888 bridge only
