@@ -1,0 +1,135 @@
+"""
+128x64 status display: IP (or the access point to join), battery, mode and
+the front range, so the robot is usable without a laptop.
+
+Reads /battery and /range/front directly, and /walle/ui_state (published by
+the web bridge: current mode and Wi-Fi summary). /oled/message
+(std_msgs/String) shows a line of text for three seconds.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import socket
+import subprocess
+import time
+
+from sensor_msgs.msg import BatteryState, Range
+from std_msgs.msg import String
+from rclpy.node import Node
+
+from .drivers import i2c
+from .drivers.oled import OledPanel
+from .node_util import LATCHED, OK, SENSOR, WARN, StatusPublisher, declare, run
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except ImportError:  # pragma: no cover
+    Image = ImageDraw = ImageFont = None
+
+DEFAULTS = {"i2c_bus": 1, "address": 0x3C, "controller": "sh1106", "title": "Wall-E",
+            "refresh_s": 1.0}
+
+
+def local_ip() -> str:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.settimeout(0.2)
+            probe.connect(("8.8.8.8", 80))
+            return probe.getsockname()[0]
+    except OSError:
+        try:
+            return subprocess.check_output(["hostname", "-I"], text=True).split()[0]
+        except Exception:
+            return "-"
+
+
+class OledNode(Node):
+    def __init__(self) -> None:
+        super().__init__("oled")
+        self.p = declare(self, DEFAULTS)
+        i2c.configure(self.p.i2c_bus)
+        self.panel = OledPanel(self.p.address, self.p.controller)
+        self.font = ImageFont.load_default() if ImageFont else None
+        self.battery = None
+        self.distance = None
+        self.ui_state: dict = {}
+        self.message = ""
+        self.message_until = 0.0
+        self.status = StatusPublisher(self, f"OLED at 0x{self.p.address:02X}")
+        self.create_subscription(BatteryState, "/battery", self._on_battery, 10)
+        self.create_subscription(Range, "/range/front", self._on_range, SENSOR)
+        self.create_subscription(String, "/walle/ui_state", self._on_ui, LATCHED)
+        self.create_subscription(String, "/oled/message", self._on_message, 10)
+        if self.panel.available:
+            self.create_timer(self.p.refresh_s, self._draw)
+        else:
+            self.get_logger().info(f"OLED not shown: {self.panel.error}")
+        self.create_timer(5.0, self._publish_status)
+
+    def _on_battery(self, msg: BatteryState) -> None:
+        self.battery = msg
+
+    def _on_range(self, msg: Range) -> None:
+        self.distance = msg.range * 100.0 if math.isfinite(msg.range) else None
+
+    def _on_ui(self, msg: String) -> None:
+        try:
+            self.ui_state = json.loads(msg.data)
+        except ValueError:
+            pass
+
+    def _on_message(self, msg: String) -> None:
+        self.message = msg.data
+        self.message_until = time.monotonic() + 3.0
+
+    def _draw(self) -> None:
+        image = Image.new("1", (self.panel.width, self.panel.height), 0)
+        draw = ImageDraw.Draw(image)
+        text = lambda xy, s: draw.text(xy, s[:21], font=self.font, fill=255)  # noqa: E731
+        text((0, 0), self.p.title)
+        draw.line((0, 11, 127, 11), fill=255)
+        if time.monotonic() < self.message_until:
+            text((0, 16), self.message)
+            self.panel.display(image)
+            return
+
+        # On the access point the IP is fixed and useless, so show the AP
+        # name instead -- that is what you need to connect.
+        wifi = self.ui_state.get("wifi") or {}
+        if wifi.get("ap_active"):
+            text((0, 15), f"AP  {wifi.get('ap_ssid', '-')}")
+            text((0, 27), f"    {wifi.get('ap_address', '-')}")
+        else:
+            text((0, 15), f"IP  {local_ip()}")
+            ssid = wifi.get("ssid") or ""
+            text((0, 27), f"NET {ssid}" if ssid else f"NET {wifi.get('mode', '-')}")
+
+        volts = self.battery.voltage if self.battery else 0.0
+        percent = int(round(self.battery.percentage * 100)) if self.battery else 0
+        text((0, 39), f"Bat {volts:.2f}V {percent}%")
+        distance = "-" if self.distance is None else f"{self.distance:.0f}cm"
+        text((0, 51), f"{str(self.ui_state.get('mode', 'manual'))[:10]} {distance}")
+        draw.rectangle((104, 39, 126, 49), outline=255, fill=0)
+        fill = int(21 * max(0, min(100, percent)) / 100)
+        if fill:
+            draw.rectangle((105, 40, 105 + fill, 48), outline=255, fill=255)
+        self.panel.display(image)
+
+    def _publish_status(self) -> None:
+        self.status.publish({"available": self.panel.available, "error": self.panel.error,
+                             "controller": self.panel.controller},
+                            OK if self.panel.available else WARN, self.panel.error or "ok")
+
+    def shutdown(self) -> None:
+        self.panel.clear()
+        self.panel.off()
+
+
+def main(args=None) -> None:
+    run(OledNode, args)
+
+
+if __name__ == "__main__":
+    main()

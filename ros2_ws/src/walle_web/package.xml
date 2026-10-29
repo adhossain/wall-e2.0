@@ -1,0 +1,31 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>walle_web</name>
+  <version>3.0.0</version>
+  <description>
+    Wall-E web console: serves the original RaspTank control pages and their
+    /api over HTTP(S), translating every command into ROS topics, services
+    and parameters. Also the Pi Zero audio link, Wi-Fi fallback AP, the
+    legacy :8888 WebSocket protocol and rosbag2 mapping runs.
+  </description>
+  <maintainer email="adhossain@gmail.com">adhossain</maintainer>
+  <license>MIT</license>
+
+  <depend>rclpy</depend>
+  <depend>std_msgs</depend>
+  <depend>std_srvs</depend>
+  <depend>sensor_msgs</depend>
+  <depend>rcl_interfaces</depend>
+  <depend>walle_interfaces</depend>
+  <depend>walle_hardware</depend>
+  <exec_depend>python3-flask</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-psutil</exec_depend>
+  <exec_depend>ros2bag</exec_depend>
+  <exec_depend>rosbag2_storage_mcap</exec_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

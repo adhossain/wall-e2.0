@@ -1,0 +1,20 @@
+# USB ethernet link to the Pi Zero that runs the audio service.
+#
+#   Pi 4 (usb0) 192.168.7.1  <--USB-->  Pi Zero 192.168.7.2, audio on :8081
+#
+# The netplan equivalent of the old NetworkManager "usb-link" profile:
+# static address, and deliberately NO gateway, so the Pi never tries to
+# route internet traffic down a USB cable to a Pi Zero. optional: true so
+# boot does not wait for the Zero.
+#
+# Install: sudo cp 60-usb-link.yaml /etc/netplan/ && sudo chmod 600 \
+#          /etc/netplan/60-usb-link.yaml && sudo netplan apply
+network:
+  version: 2
+  renderer: networkd
+  ethernets:
+    usb0:
+      dhcp4: false
+      dhcp6: false
+      optional: true
+      addresses: [192.168.7.1/24]

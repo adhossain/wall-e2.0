@@ -1,0 +1,259 @@
+# Wall-E (RaspTank2 on the Hiwonder Ackermann chassis, Adeept Robot HAT V3)
+#
+# Every tunable in one place, ported from the old firmware's config.py.
+# Measured values that the web UI or the calibration tools write go to
+# ~/.walle/calibration.json instead and override what is here at start-up.
+#
+# Status of each value, from docs/ros2-migration.md:
+#   MEASURED  carried over, still valid (drivetrain did not move)
+#   REDO      positional -- the sensor was remounted; this is the OLD value,
+#             kept only as a sanity check and a provisional default
+#
+# Frame geometry (lidar, sonar, IMU, camera positions) lives in the URDF,
+# not here: urdf/walle.urdf.
+
+base:
+  ros__parameters:
+    i2c_bus: 1
+    pca9685_address: 95            # 0x5F on HAT V3, NOT the usual 0x40
+    pwm_frequency: 50              # shared with the servos -> 4.88 us steering steps
+    motor:
+      channels: [15, 14, 12, 13, 11, 10, 8, 9]   # (IN1, IN2) for ports 1..4
+      left_port: 1                 # M2 on the board
+      right_port: 2                # M1 on the board
+      left_invert: false
+      right_invert: false
+      left_trim: 0.0
+      right_trim: 0.0
+      deadband: 18.0
+    # 6 V motors on a 2S pack (8.4 V full = 40% over rating). The mast makes
+    # the car top-heavy, so speed eases down to speed_at_lock at full lock.
+    max_speed: 100.0               # UNMEASURED (T-093j)
+    speed_at_lock: 35.0            # UNMEASURED (T-093j)
+    steering:
+      channel: 3                   # header "CH4" -- silkscreen is offset by one
+      # REDO: moved when the steering arms were adjusted. Calibrate live from
+      # the web UI (Drive > Calibrate steering) and press Save.
+      center_us: 1610.0
+      left_lock_us: 2000.0
+      right_lock_us: 960.0
+      # REDO: already stale. From the turning circle: atan(wheelbase / radius).
+      left_lock_deg: 23.1
+      right_lock_deg: 28.7
+      margin_deg: 2.0
+    wheelbase_m: 0.16              # MEASURED 2026-10-27
+    track_m: 0.12                  # MEASURED 2026-10-27
+    encoder:
+      enabled: true
+      left_pins: [4, 7]            # MEASURED. BCM7 needs dtoverlay=spi0-1cs,no_miso
+      right_pins: [19, 13]         # MEASURED
+      left_invert: false
+      right_invert: false
+      counts_per_m_left: 2766.0    # MEASURED under power, 3 runs, 1.0% spread
+      counts_per_m_right: 2756.0   # MEASURED under power, 3 runs, 1.4% spread
+      speed_window_s: 0.25
+    wheel_radius_m: 0.0341         # MEASURED rolling radius (590 counts/rev, 0.214 m/rev)
+    odom:
+      gyro_deadband_dps: 0.3
+      publish_tf: true
+      frame_id: odom
+    base_frame_id: base_link
+    imu_stale_s: 0.2
+    cmd_timeout_s: 0.5
+    top_speed_ms: 0.70             # MEASURED: full throttle, charged pack
+    control_hz: 50.0
+    status_hz: 5.0
+    cliff:
+      guard: true                  # false ONLY if the cliff sensor is removed
+      stale_s: 0.5
+      clear_reverse_m: 0.05
+      latch_fallback_s: 10.0
+    collision:
+      guard: true
+      min_cm: 5.0                  # from the SENSOR; add the bumper setback when measured
+      top_speed_cms: 69.9          # MEASURED 2026-10-27
+      brake_cm: 9.0                # MEASURED 2026-10-27, scales with speed squared
+      sensor_latency_s: 0.12
+      block_on_fault: false        # true = stop on a sonar pinned at max range too
+      rear_sonar: true
+      range_stale_s: 1.0
+    lidar_guard:
+      enabled: true
+      half_width_deg: 25.0
+      front_overhang_m: 0.14       # lidar to front bumper -- UNMEASURED, generous
+      rear_overhang_m: 0.16        # lidar to rear bumper -- UNMEASURED, generous
+      stale_s: 0.5
+      laser_frame: laser
+    stall:                         # wheels driven, car not moving = blocked low down
+      min_speed: 10.0
+      grace_s: 0.5
+      window_s: 0.7
+      min_travel_m: 0.015
+      guard: false                 # true = refuse that direction once stalled
+    heading_hold:                  # OFF: steering resolution is coarser than the drift
+      enabled: false
+      kp: 0.5
+      ki: 1.0
+      max_deg: 8.0
+      trim_deg: 0.0
+      smoothing: 0.5
+      deadband_dps: 0.3
+      min_speed: 15.0
+
+imu:
+  ros__parameters:
+    i2c_bus: 1
+    address: 104                   # 0x68
+    rate_hz: 50.0
+    frame_id: imu_link
+    # REDO: board orientation. It was UPSIDE DOWN (roll -178.5 level, left
+    # turn read negative). Run `ros2 run walle_tools imu_level` -- it checks
+    # the yaw sign and measures the level offsets into calibration.json.
+    mount_rpy_deg: [180.0, 0.0, 0.0]
+    pitch_offset_deg: 0.0
+    roll_offset_deg: 0.0
+    filter_alpha: 0.96
+    bias_samples: 80
+
+power:
+  ros__parameters:
+    i2c_bus: 1
+    adc_type: ads1115              # external ADS1115; the HAT's ADS7830 is dead
+    address: 72                    # 0x48
+    battery:
+      channel: 0
+      divider_top: 4000.0          # MEASURED: 4k/1k, NOT the schematic's 3k/1k
+      divider_bottom: 1000.0
+      calibration: 1.0266667       # 7.70 / 7.50, against a meter at the terminals
+      full_v: 7.7                  # LOADED full: this pack sags 0.4 V on switch-on
+      empty_v: 6.0
+      warn_v: 6.4
+      poll_s: 2.0
+    cliff:
+      enabled: true
+      channel: 1
+      threshold_v: 0.86            # REDO: depends on the beam path. walle_tools cliff_cal
+      confirm_samples: 4
+      max_plausible_v: 1.70
+      noise_limit_fraction: 0.10
+      min_battery_v: 7.00          # below this the guard switches OFF (owner's choice)
+      restore_battery_v: 7.20
+
+sonar:
+  ros__parameters:
+    front:
+      trigger: 23
+      echo: 24
+    rear:
+      enabled: true                # intermittent, recovers on a power cycle
+      trigger: 5
+      echo: 6                      # 1k/2k divider on echo
+    max_m: 2.0
+    interleave_s: 0.03
+    pinned_limit: 40
+    recovery_reads: 5
+
+gimbal:
+  ros__parameters:
+    pca9685_address: 95
+    pan:
+      channel: 2
+      direction: -1
+      min_deg: 0.0
+      max_deg: 180.0
+      home_deg: 90.0               # UI trim + save writes calibration.json
+    tilt:
+      channel: 4
+      direction: -1
+      min_deg: 40.0
+      max_deg: 160.0
+      home_deg: 90.0
+
+lidar:
+  ros__parameters:
+    port: ""                       # blank: first /dev/serial/by-id or /dev/ttyUSB*
+    frame_id: laser
+    bins: 720
+    range_max: 12.0
+
+scan_filter:
+  ros__parameters:
+    # Used everywhere until the per-bearing mask is measured (walle_tools
+    # lidar_mask). Large enough that the robot never sees itself; blinds the
+    # near field, which the sonars and the stall detector cover.
+    self_radius_m: 0.22
+
+leds:
+  ros__parameters:
+    count: 16
+    brightness: 130
+    order: GRB
+    startup_mode: "breathe 40 70 200"
+
+buzzer:
+  ros__parameters:
+    pin: 18
+
+ir_remote:
+  ros__parameters:
+    pin: 12
+
+oled:
+  ros__parameters:
+    address: 60                    # 0x3C
+    controller: sh1106             # random noise on screen = wrong controller
+    title: Wall-E
+
+behaviours:
+  ros__parameters:
+    turn_fraction: 0.6
+    cliff_check: true
+    rear_sonar: true
+    avoid:
+      speed: 32.0
+      slow_speed: 22.0
+      clear_cm: 55.0
+      slow_cm: 35.0
+      stop_cm: 22.0
+      rear_stop_cm: 15.0
+    keep:
+      distance_cm: 35.0
+      tolerance_cm: 6.0
+
+vision:
+  ros__parameters:
+    image_topic: /camera/image_raw
+    jpeg_quality: 70
+    fps_limit: 24.0
+    night:
+      enabled: false               # needs IR LEDs behind a transistor on GPIO25
+
+camera:
+  ros__parameters:
+    width: 640
+    height: 480
+    format: RGB888
+    role: video
+    frame_id: camera_optical_frame
+
+web:
+  ros__parameters:
+    http_port: 5000
+    https_enabled: true            # browser mic needs HTTPS: scripts/make_cert.sh
+    tls_cert: ~/.walle/certs/cert.pem
+    tls_key: ~/.walle/certs/key.pem
+    audio:
+      enabled: true
+      zero_url: http://192.168.7.2:8081
+    ws_compat:
+      enabled: true
+      port: 8888
+    wifi:
+      ap_fallback: true            # needs NetworkManager; Ubuntu server uses netplan
+      ap_ssid: rasp-tank
+      ap_password: hq6k2q99
+    maps:
+      dir: ~/.walle/maps
+    default_speed: 55
+    command_watchdog_s: 1.5
+    ir_steer_fraction: 0.6

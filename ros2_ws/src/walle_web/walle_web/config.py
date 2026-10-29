@@ -1,0 +1,82 @@
+"""
+Settings for the web side: HTTP server, audio link, Wi-Fi fallback, legacy
+WebSocket bridge.
+
+Module-level names, as in the old firmware's config.py, because wifi.py and
+audio.py were carried over unchanged and read them this way. The values
+below are defaults; the bridge node overwrites them from its ROS parameters
+at start-up (see walle_bringup/config/walle.yaml, section `web`).
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+CONFIG_DIR = Path(os.environ.get("WALLE_CONFIG_DIR", Path.home() / ".walle"))
+
+# -- HTTP / HTTPS -------------------------------------------------------------
+HTTP_HOST = "0.0.0.0"
+HTTP_PORT = 5000
+# Required for the browser mic: getUserMedia only exists in a secure context.
+# walle_bringup/scripts/make_cert.sh writes these.
+HTTPS_ENABLED = True
+TLS_CERT = str(CONFIG_DIR / "certs" / "cert.pem")
+TLS_KEY = str(CONFIG_DIR / "certs" / "key.pem")
+
+# -- Audio (Pi Zero over the USB gadget link, 192.168.7.1 <-> .2) --------------
+AUDIO_ENABLED = True
+AUDIO_ZERO_URL = "http://192.168.7.2:8081"
+AUDIO_RATE = 48000          # DA7212 does 48k stereo only
+AUDIO_CHANNELS = 2
+AUDIO_BROWSER_RATE = 16000  # downsampled on the Pi 4 for the browser
+AUDIO_CHUNK = 4096
+
+# -- Legacy :8888 WebSocket protocol for the Adeept PyQt client ----------------
+WS_COMPAT_ENABLED = True
+WS_COMPAT_PORT = 8888
+WS_COMPAT_USER = "admin"
+WS_COMPAT_PASSWORD = "123456"
+
+# -- Wi-Fi fallback access point (needs NetworkManager / nmcli) ----------------
+AP_FALLBACK_ENABLED = True
+WIFI_INTERFACE = "wlan0"
+WIFI_MODE = "auto"          # auto | ap | client; saved choice wins
+AP_SSID = "rasp-tank"
+AP_PASSWORD = "hq6k2q99"
+AP_PASSWORD_FALLBACK = "rasptank"
+AP_ADDRESS = "192.168.50.1"
+AP_STARTUP_GRACE_S = 30
+AP_CHECK_INTERVAL_S = 15
+AP_FAIL_CHECKS = 3
+AP_SCAN_FOR_KNOWN = True
+
+# -- Mapping runs (rosbag2) ------------------------------------------------------
+MAPS_DIR = str(CONFIG_DIR / "maps")
+MAP_MIN_FREE_MB = 200
+MAP_TILT_LIMIT_DEG = 2.0
+
+# -- Driving from the console ----------------------------------------------------
+DEFAULT_SPEED = 55
+COMMAND_WATCHDOG_SECONDS = 1.5
+IR_STEER_FRACTION = 0.6
+CLIFF_CLEAR_REVERSE_M = 0.05
+
+# -- ROS parameter name -> this module's attribute ----------------------------------
+PARAMETERS = {
+    "http_host": "HTTP_HOST", "http_port": "HTTP_PORT", "https_enabled": "HTTPS_ENABLED",
+    "tls_cert": "TLS_CERT", "tls_key": "TLS_KEY",
+    "audio.enabled": "AUDIO_ENABLED", "audio.zero_url": "AUDIO_ZERO_URL",
+    "audio.browser_rate": "AUDIO_BROWSER_RATE", "audio.chunk": "AUDIO_CHUNK",
+    "ws_compat.enabled": "WS_COMPAT_ENABLED", "ws_compat.port": "WS_COMPAT_PORT",
+    "ws_compat.user": "WS_COMPAT_USER", "ws_compat.password": "WS_COMPAT_PASSWORD",
+    "wifi.ap_fallback": "AP_FALLBACK_ENABLED", "wifi.interface": "WIFI_INTERFACE",
+    "wifi.mode": "WIFI_MODE", "wifi.ap_ssid": "AP_SSID", "wifi.ap_password": "AP_PASSWORD",
+    "wifi.ap_address": "AP_ADDRESS", "wifi.startup_grace_s": "AP_STARTUP_GRACE_S",
+    "wifi.check_interval_s": "AP_CHECK_INTERVAL_S", "wifi.fail_checks": "AP_FAIL_CHECKS",
+    "wifi.scan_for_known": "AP_SCAN_FOR_KNOWN",
+    "maps.dir": "MAPS_DIR", "maps.min_free_mb": "MAP_MIN_FREE_MB",
+    "maps.tilt_limit_deg": "MAP_TILT_LIMIT_DEG",
+    "default_speed": "DEFAULT_SPEED", "command_watchdog_s": "COMMAND_WATCHDOG_SECONDS",
+    "ir_steer_fraction": "IR_STEER_FRACTION",
+}

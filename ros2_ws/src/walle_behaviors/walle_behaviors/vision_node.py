@@ -1,0 +1,597 @@
+"""
+Camera modes and the video stream the web console shows.
+
+Frames come from camera_ros (/camera/image_raw, libcamera underneath); this
+node runs the active OpenCV mode on each one, draws its overlay, and
+publishes the result as JPEG on /vision/image/compressed. The web bridge
+broadcasts that one stream to every browser, so five viewers cost the same
+as one.
+
+Modes (the original protocol's names, so old clients keep working):
+    none         pass-through
+    findColor    follow a coloured blob with the gimbal
+    watchDog     motion detection; events on /vision/motion
+    findlineCV   follow a line on the floor, driving the car
+    trackObject  CamShift on a hue histogram of a picked region
+
+Control on /vision/command (std_msgs/String):
+    mode <name> | color H S V | select X Y | centre | clear
+    follow on|off | drive on|off | line_color 0|255 | line_row_1 N
+    line_row_2 N | threshold N | night on|off|auto|manual
+
+Line following drives through /cmd_drive like everything else, so the base
+node's guards apply. This car cannot spin: when the line is lost the old
+"spin back toward it" became a stop.
+
+Night vision (IR illuminator on a GPIO, OFF in config) uses the image
+itself as the light meter, with separate on/off thresholds, a dwell time
+and a minimum hold so that switching the lamp on -- which brightens the
+very scene being measured -- cannot make it oscillate.
+"""
+
+from __future__ import annotations
+
+import datetime
+import math
+import threading
+import time
+
+import numpy as np
+from rclpy.node import Node
+from sensor_msgs.msg import CompressedImage, Image
+from std_msgs.msg import String
+
+from walle_hardware.drivers import gpio
+from walle_hardware.node_util import OK, SENSOR, WARN, StatusPublisher, declare, run
+from walle_interfaces.msg import DriveCommand, GimbalCommand
+
+from .filters import PID, Kalman1D
+
+try:
+    import cv2
+    from cv_bridge import CvBridge
+    IMPORT_ERROR = ""
+except ImportError as exc:  # pragma: no cover
+    cv2 = None
+    CvBridge = None
+    IMPORT_ERROR = str(exc)
+
+FONT = 0  # cv2.FONT_HERSHEY_SIMPLEX
+MODES = ("none", "findColor", "watchDog", "findlineCV", "trackObject")
+
+DEFAULTS = {
+    "image_topic": "/camera/image_raw",
+    "jpeg_quality": 70,
+    "fps_limit": 24.0,
+    "stale_s": 2.0,
+    "color_lower": [24, 100, 100],         # yellow-ish, OpenCV HSV
+    "color_upper": [44, 255, 255],
+    "motion_min_area": 5000,
+    "line.threshold": 80,
+    "line.row_1": 440,
+    "line.row_2": 380,
+    "line.color": 255,                     # 255 = white line, 0 = black
+    "line.turn_speed": 45.0,
+    "line.forward_speed": 45.0,
+    "line.turn_fraction": 0.6,
+    "line.tilt_deg": 60.0,
+    "track.select_fraction": 0.22,
+    "track.min_confidence": 24.0,
+    "track.lost_frames": 12,
+    "track.deadzone_px": 26,
+    "track.reacquire_min": 90.0,
+    "night.enabled": False,
+    "night.pin": 25,
+    "night.active_high": True,
+    "night.auto": True,
+    "night.on_luma": 45.0,
+    "night.off_luma": 110.0,
+    "night.dwell_s": 4.0,
+    "night.min_hold_s": 20.0,
+}
+
+
+class VisionNode(Node):
+    def __init__(self) -> None:
+        super().__init__("vision")
+        self.p = declare(self, DEFAULTS)
+        self.bridge = CvBridge() if CvBridge else None
+        self.mode = "none"
+        self.fps = 0.0
+        self.luma = None
+        self.cv_error = ""
+        self.frames = 0
+        self._last_frame = 0.0
+        self._last_publish = 0.0
+        self._lock = threading.RLock()
+
+        # findColor
+        self.color_lower = np.array(self.p.color_lower, dtype=np.uint8)
+        self.color_upper = np.array(self.p.color_upper, dtype=np.uint8)
+        self.color_found = False
+        self._pan_pid = PID(kp=0.045, kd=0.006, output_limit=6.0)
+        self._tilt_pid = PID(kp=0.040, kd=0.005, output_limit=6.0)
+        self._kalman_x = Kalman1D()
+        self._kalman_y = Kalman1D()
+        self._box = None
+        # trackObject
+        self._track_window = None
+        self._track_hist = None
+        self._track_pending = None
+        self.track_locked = False
+        self._track_lost = 0
+        self._track_pan = PID(kp=0.040, kd=0.006, output_limit=5.0)
+        self._track_tilt = PID(kp=0.035, kd=0.005, output_limit=5.0)
+        self.track_follow = True
+        # watchDog
+        self._average = None
+        self._motion_box = None
+        self._last_motion = 0.0
+        # findlineCV
+        self.line_threshold = int(self.p.line_threshold)
+        self.line_row_1 = int(self.p.line_row_1)
+        self.line_row_2 = int(self.p.line_row_2)
+        self.line_color = int(self.p.line_color)
+        self.cv_drive = True
+        self._line_center = None
+        # night vision
+        self.night_auto = bool(self.p.night_auto)
+        self.night_on = False
+        self.night_reason = "disabled in config"
+        self.night_error = "disabled in config"
+        self._night_changed = 0.0
+        self._night_candidate = None
+        self._night_since = None
+        self._lamp = None
+        if self.p.night_enabled:
+            self._open_lamp()
+
+        self.jpeg_pub = self.create_publisher(CompressedImage, "/vision/image/compressed", SENSOR)
+        self.motion_pub = self.create_publisher(String, "/vision/motion", 10)
+        self.drive_pub = self.create_publisher(DriveCommand, "/cmd_drive", 10)
+        self.gimbal_pub = self.create_publisher(GimbalCommand, "/gimbal/cmd", 10)
+        self.status = StatusPublisher(self, "camera / OpenCV")
+        self.create_subscription(Image, self.p.image_topic, self._on_image, SENSOR)
+        self.create_subscription(String, "/vision/command", self._on_command, 10)
+        self.create_timer(0.5, self._publish_status)
+        self.create_timer(0.5, self._night_tick)
+        if cv2 is None:
+            self.get_logger().error(f"OpenCV/cv_bridge missing: {IMPORT_ERROR}")
+
+    # -- commands ------------------------------------------------------------
+    def _on_command(self, msg: String) -> None:
+        parts = msg.data.split()
+        if not parts:
+            return
+        word, args = parts[0], parts[1:]
+        try:
+            if word == "mode" and args:
+                self.set_mode(args[0])
+            elif word == "color" and len(args) >= 3:
+                h, s, v = (int(float(a)) for a in args[:3])
+                with self._lock:
+                    self.color_lower = np.array([max(0, h - 15), max(0, s - 90), max(0, v - 90)],
+                                                dtype=np.uint8)
+                    self.color_upper = np.array([min(179, h + 15), min(255, s + 90),
+                                                 min(255, v + 90)], dtype=np.uint8)
+            elif word == "select" and len(args) >= 2:
+                self.select_target(float(args[0]), float(args[1]))
+            elif word == "centre":
+                self.select_target(0.5, 0.5)
+            elif word == "clear":
+                with self._lock:
+                    self._track_window = self._track_hist = self._track_pending = None
+                    self.track_locked = False
+            elif word == "follow" and args:
+                self.track_follow = args[0] == "on"
+            elif word == "drive" and args:
+                self.cv_drive = args[0] == "on"
+                if not self.cv_drive:
+                    self._drive(0.0, 0.0)
+            elif word == "line_color" and args:
+                self.line_color = 255 if int(float(args[0])) else 0
+            elif word in ("line_row_1", "line_row_2", "threshold") and args:
+                value = int(float(args[0]))
+                setattr(self, "line_threshold" if word == "threshold" else word, value)
+            elif word == "night" and args:
+                self.night_command(args[0])
+            else:
+                self.get_logger().warning(f"unknown vision command: {msg.data}")
+        except ValueError:
+            self.get_logger().warning(f"bad vision command: {msg.data}")
+
+    def set_mode(self, mode: str) -> None:
+        if mode not in MODES:
+            self.get_logger().warning(f"unknown camera mode: {mode}")
+            return
+        with self._lock:
+            if mode == self.mode:
+                return
+            leaving_line = self.mode == "findlineCV"
+            self.mode = mode
+            self._average = self._box = self._motion_box = self._line_center = None
+            self._track_pending = None
+            self.track_locked = False
+            self._pan_pid.reset()
+            self._tilt_pid.reset()
+        if leaving_line or mode == "none":
+            self._drive(0.0, 0.0)
+        if mode == "findlineCV":
+            self.gimbal_pub.publish(GimbalCommand(mode=GimbalCommand.MOVE, pan=math.nan,
+                                                  tilt=float(self.p.line_tilt_deg)))
+        self.get_logger().info(f"camera mode: {mode}")
+
+    def select_target(self, nx: float, ny: float) -> None:
+        """Normalised 0-1 coordinates, so the browser needs no resolution."""
+        with self._lock:
+            self._track_pending = (max(0.0, min(1.0, nx)), max(0.0, min(1.0, ny)))
+            self.track_locked = False
+            self._track_lost = 0
+            self._track_pan.reset()
+            self._track_tilt.reset()
+
+    def _drive(self, speed: float, steer: float) -> None:
+        self.drive_pub.publish(DriveCommand(speed=float(speed), steer=float(steer), source="line"))
+
+    def _gimbal(self, pan: float, tilt: float, speed: float) -> None:
+        self.gimbal_pub.publish(GimbalCommand(mode=GimbalCommand.RELATIVE, pan=float(pan),
+                                              tilt=float(tilt), speed=float(speed)))
+
+    # -- frames --------------------------------------------------------------
+    def _on_image(self, msg: Image) -> None:
+        if self.bridge is None:
+            return
+        now = time.monotonic()
+        # Rate-limit the whole pipeline: the camera may run faster than the
+        # browser needs, and every frame costs a JPEG encode.
+        if now - self._last_publish < 1.0 / max(1.0, self.p.fps_limit):
+            return
+        try:
+            frame = self.bridge.imgmsg_to_cv2(msg, "bgr8")
+        except Exception as exc:
+            self.cv_error = f"cannot convert {msg.encoding} frames: {exc}"
+            return
+        self.frames += 1
+        if self.frames % 8 == 0:
+            # Cheap light meter on a subsampled frame; drives night vision.
+            self.luma = float(frame[::8, ::8].mean())
+        try:
+            frame = self._process(frame)
+        except Exception as exc:
+            # Not debug: a silent failure here looks exactly like "the
+            # feature does nothing", which is impossible to diagnose.
+            self.get_logger().warning(f"CV step failed in mode {self.mode}: {exc}",
+                                      throttle_duration_sec=5.0)
+            self.cv_error = str(exc)
+        ok, buffer = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY),
+                                                  int(self.p.jpeg_quality)])
+        if ok:
+            out = CompressedImage(format="jpeg", data=buffer.tobytes())
+            out.header = msg.header
+            self.jpeg_pub.publish(out)
+        self.fps = round(1.0 / max(1e-3, now - self._last_publish), 1) if self._last_publish else 0.0
+        self._last_publish = now
+        self._last_frame = now
+
+    def _process(self, frame):
+        mode = self.mode
+        if mode == "findColor":
+            self._find_color(frame)
+            return self._draw_color(frame)
+        if mode == "watchDog":
+            self._watch_dog(frame)
+            return self._draw_motion(frame)
+        if mode == "findlineCV":
+            return self._find_line(frame)
+        if mode == "trackObject":
+            return self._track_object(frame)
+        return frame
+
+    # findColor ---------------------------------------------------------------
+    def _find_color(self, frame) -> None:
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        mask = cv2.inRange(hsv, self.color_lower, self.color_upper)
+        mask = cv2.dilate(cv2.erode(mask, None, iterations=2), None, iterations=2)
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not contours:
+            self.color_found, self._box = False, None
+            return
+        (x, y), radius = cv2.minEnclosingCircle(max(contours, key=cv2.contourArea))
+        if radius < 8:
+            self.color_found, self._box = False, None
+            return
+        self.color_found = True
+        self._box = (x, y, radius)
+        height, width = frame.shape[:2]
+        error_x = width / 2 - self._kalman_x.update(x)
+        error_y = height / 2 - self._kalman_y.update(y)
+        pan = self._pan_pid.update(error_x) * 0.1 if abs(error_x) > 18 else 0.0
+        tilt = -self._tilt_pid.update(error_y) * 0.1 if abs(error_y) > 18 else 0.0
+        if pan or tilt:
+            self._gimbal(pan, tilt, 90.0)
+
+    def _draw_color(self, frame):
+        label = "target locked" if self.color_found else "searching"
+        cv2.putText(frame, label, (12, 26), FONT, 0.6, (255, 255, 255), 1, cv2.LINE_AA)
+        if self._box:
+            x, y, radius = self._box
+            cv2.circle(frame, (int(x), int(y)), int(radius), (0, 255, 128), 2)
+            cv2.circle(frame, (int(x), int(y)), 3, (0, 255, 128), -1)
+        return frame
+
+    # watchDog ----------------------------------------------------------------
+    def _watch_dog(self, frame) -> None:
+        gray = cv2.GaussianBlur(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (21, 21), 0)
+        if self._average is None:
+            self._average = gray.copy().astype("float")
+            return
+        cv2.accumulateWeighted(gray, self._average, 0.5)
+        delta = cv2.absdiff(gray, cv2.convertScaleAbs(self._average))
+        thresh = cv2.dilate(cv2.threshold(delta, 5, 255, cv2.THRESH_BINARY)[1], None, iterations=2)
+        contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        box = next((cv2.boundingRect(c) for c in contours
+                    if cv2.contourArea(c) >= self.p.motion_min_area), None)
+        now = time.monotonic()
+        if box:
+            self._motion_box = box
+            if now - self._last_motion > 3.0:
+                self.motion_pub.publish(String(data=datetime.datetime.now().strftime("%H:%M:%S")))
+            self._last_motion = now
+        elif now - self._last_motion > 1.0:
+            self._motion_box = None
+
+    def _draw_motion(self, frame):
+        if self._motion_box:
+            x, y, w, h = self._motion_box
+            cv2.rectangle(frame, (x, y), (x + w, y + h), (0, 220, 255), 2)
+            cv2.putText(frame, "motion", (x, max(16, y - 6)), FONT, 0.5, (0, 220, 255), 1,
+                        cv2.LINE_AA)
+        return frame
+
+    # trackObject -------------------------------------------------------------
+    def _begin_track(self, frame, nx: float, ny: float) -> None:
+        height, width = frame.shape[:2]
+        half = max(12, int(min(width, height) * self.p.track_select_fraction / 2))
+        cx, cy = int(nx * width), int(ny * height)
+        x = max(0, min(width - 2 * half, cx - half))
+        y = max(0, min(height - 2 * half, cy - half))
+        w, h = min(2 * half, width - x), min(2 * half, height - y)
+        roi = frame[y:y + h, x:x + w]
+        if roi.size == 0:
+            return
+        hsv_roi = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        # Very dark or washed-out pixels have meaningless hue.
+        mask = cv2.inRange(hsv_roi, np.array((0., 60., 40.)), np.array((180., 255., 255.)))
+        hist = cv2.calcHist([hsv_roi], [0], mask, [16], [0, 180])
+        cv2.normalize(hist, hist, 0, 255, cv2.NORM_MINMAX)
+        if float(hist.max()) <= 0.0:
+            self._track_hist = self._track_window = None
+            self.track_locked = False
+            self.cv_error = "that area has no strong colour -- pick something more colourful"
+            return
+        self._track_hist = hist
+        self._track_window = (x, y, w, h)
+        self.track_locked = True
+        self._track_lost = 0
+        self.cv_error = ""
+
+    def _reacquire(self, back, width: int, height: int):
+        """CamShift only looks near its last window; anything that moves
+        faster escapes it for good. Search the whole frame instead."""
+        _, best, _, location = cv2.minMaxLoc(cv2.GaussianBlur(back, (31, 31), 0))
+        if best < self.p.track_reacquire_min:
+            return None
+        x, y, w, h = self._track_window
+        return (int(max(0, min(width - w, location[0] - w / 2))),
+                int(max(0, min(height - h, location[1] - h / 2))), w, h)
+
+    def _track_object(self, frame):
+        with self._lock:
+            pending, self._track_pending = self._track_pending, None
+        if pending is not None:
+            self._begin_track(frame, *pending)
+        height, width = frame.shape[:2]
+        if self._track_hist is None or self._track_window is None:
+            cx, cy = width // 2, height // 2
+            cv2.drawMarker(frame, (cx, cy), (255, 255, 255), cv2.MARKER_CROSS, 26, 1)
+            cv2.rectangle(frame, (cx - 52, cy - 52), (cx + 52, cy + 52), (255, 255, 255), 1)
+            cv2.putText(frame, "aim, then Lock centre  (or tap the object)", (12, 26), FONT,
+                        0.55, (255, 255, 255), 1, cv2.LINE_AA)
+            return frame
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        back = cv2.calcBackProject([hsv], [0], self._track_hist, [0, 180], 1)
+        valid = cv2.inRange(hsv, np.array((0., 60., 40.)), np.array((180., 255., 255.)))
+        back = cv2.bitwise_and(back, valid)
+        criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 10, 1)
+        try:
+            rotated, window = cv2.CamShift(back, self._track_window, criteria)
+        except cv2.error:
+            self.track_locked = False
+            return frame
+        x, y, w, h = window
+        confidence = float(back[y:y + h, x:x + w].mean()) if w > 2 and h > 2 else 0.0
+        if w < 12 or h < 12 or confidence < self.p.track_min_confidence:
+            found = self._reacquire(back, width, height)
+            if found is not None:
+                self._track_window = found
+                try:
+                    rotated, window = cv2.CamShift(back, self._track_window, criteria)
+                    x, y, w, h = window
+                    confidence = float(back[y:y + h, x:x + w].mean()) if w > 2 and h > 2 else 0.0
+                except cv2.error:
+                    confidence = 0.0
+        if w >= 12 and h >= 12 and confidence >= self.p.track_min_confidence:
+            self._track_window = window
+            self.track_locked = True
+            self._track_lost = 0
+            if self.track_follow:
+                error_x = width / 2 - (x + w / 2)
+                error_y = height / 2 - (y + h / 2)
+                dead = self.p.track_deadzone_px
+                pan = self._track_pan.update(error_x) * 0.12 if abs(error_x) > dead else 0.0
+                tilt = -self._track_tilt.update(error_y) * 0.12 if abs(error_y) > dead else 0.0
+                if pan or tilt:
+                    self._gimbal(pan, tilt, 140.0)
+            cv2.polylines(frame, [cv2.boxPoints(rotated).astype(int)], True, (0, 255, 128), 2)
+            cv2.drawMarker(frame, (int(x + w / 2), int(y + h / 2)), (0, 255, 128),
+                           cv2.MARKER_CROSS, 18, 2)
+            cv2.putText(frame, f"tracking  {confidence:.0f}", (12, 26), FONT, 0.6, (0, 255, 128),
+                        1, cv2.LINE_AA)
+            return frame
+        self._track_lost += 1
+        self.track_locked = False
+        cv2.putText(frame, "searching..." if self._track_lost <= self.p.track_lost_frames
+                    else "target lost", (12, 26), FONT, 0.6, (0, 140, 255), 1, cv2.LINE_AA)
+        return frame
+
+    # findlineCV --------------------------------------------------------------
+    def _find_line(self, frame):
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        _, binary = cv2.threshold(gray, self.line_threshold, 255, cv2.THRESH_BINARY)
+        binary = cv2.dilate(cv2.erode(binary, None, iterations=2), None, iterations=2)
+        height, width = binary.shape[:2]
+        rows = [min(max(0, r), height - 1) for r in (self.line_row_1, self.line_row_2)]
+        centers, marks = [], []
+        for row in rows:
+            indices = np.where(binary[row] == self.line_color)[0]
+            if indices.size < 3 or (indices[-1] - indices[0]) > width * 0.8:
+                marks.append(None)
+                continue
+            left, right = int(indices[1]), int(indices[-2])
+            centers.append((left + right) // 2)
+            marks.append((left, right, row))
+        self._line_center = int(sum(centers) / len(centers)) if centers else None
+        self._steer(self._line_center, width)
+
+        display = cv2.cvtColor(binary, cv2.COLOR_GRAY2BGR)
+        text = "following white line" if self.line_color == 255 else "following black line"
+        cv2.putText(display, text, (12, 26), FONT, 0.55, (128, 255, 128), 1, cv2.LINE_AA)
+        for mark in marks:
+            if mark:
+                left, right, row = mark
+                cv2.line(display, (0, row), (width, row), (255, 140, 60), 1)
+                cv2.line(display, (left, row - 12), (left, row + 12), (255, 140, 60), 2)
+                cv2.line(display, (right, row - 12), (right, row + 12), (60, 140, 255), 2)
+        if self._line_center is not None:
+            cv2.drawMarker(display, (self._line_center, sum(rows) // 2), (0, 0, 255),
+                           cv2.MARKER_CROSS, 22, 2)
+        return display
+
+    def _steer(self, center, width: int) -> None:
+        if not self.cv_drive:
+            self._drive(0.0, 0.0)
+            return
+        if center is None:
+            self._drive(0.0, 0.0)          # this car cannot spin back toward it
+        elif center > width * 0.72:
+            self._drive(self.p.line_turn_speed, -self.p.line_turn_fraction)
+        elif center < width * 0.28:
+            self._drive(self.p.line_turn_speed, self.p.line_turn_fraction)
+        else:
+            self._drive(self.p.line_forward_speed, 0.0)
+
+    # -- night vision ----------------------------------------------------------
+    def _open_lamp(self) -> None:
+        try:
+            handle = gpio.chip()
+            gpio.lgpio.gpio_claim_output(handle, self.p.night_pin,
+                                         0 if self.p.night_active_high else 1)
+            self._lamp = handle
+            self.night_error = ""
+            self.night_reason = "auto" if self.night_auto else "manual"
+        except Exception as exc:
+            self.night_error = gpio.explain(exc)
+            self.get_logger().warning(f"IR illuminator unavailable: {self.night_error}")
+
+    def _set_lamp(self, on: bool) -> bool:
+        if self._lamp is None:
+            return False
+        if on != self.night_on:
+            level = int(on) if self.p.night_active_high else int(not on)
+            gpio.lgpio.gpio_write(self._lamp, self.p.night_pin, level)
+            self.night_on = on
+            self._night_changed = time.monotonic()
+            self.get_logger().info(f"IR illuminator {'on' if on else 'off'}")
+        return True
+
+    def night_command(self, word: str) -> None:
+        if word in ("on", "off"):
+            self.night_auto = False
+            self._set_lamp(word == "on")
+            self.night_reason = f"manual {word}"
+        elif word == "toggle":
+            self.night_auto = False
+            self._set_lamp(not self.night_on)
+            self.night_reason = f"manual {'on' if self.night_on else 'off'}"
+        elif word in ("auto", "manual"):
+            self.night_auto = word == "auto"
+            self._night_candidate = self._night_since = None
+            self.night_reason = word
+
+    def _night_tick(self) -> None:
+        if self._lamp is None or not self.night_auto:
+            return
+        luma = self.luma
+        if luma is None:
+            self.night_reason = "no image"
+            return
+        now = time.monotonic()
+        if now - self._night_changed < self.p.night_min_hold_s:
+            self.night_reason = f"holding ({luma:.0f})"
+            return
+        if not self.night_on and luma < self.p.night_on_luma:
+            want = True
+        elif self.night_on and luma > self.p.night_off_luma:
+            want = False
+        else:
+            self._night_candidate = self._night_since = None
+            self.night_reason = f"steady ({luma:.0f})"
+            return
+        if self._night_candidate != want:
+            self._night_candidate, self._night_since = want, now
+        elapsed = now - (self._night_since or now)
+        if elapsed >= self.p.night_dwell_s:
+            self._set_lamp(want)
+            self._night_candidate = self._night_since = None
+            self.night_reason = f"auto {'on' if want else 'off'} ({luma:.0f})"
+        else:
+            self.night_reason = (f"{'dark' if want else 'light'} "
+                                 f"{self.p.night_dwell_s - elapsed:.0f}s ({luma:.0f})")
+
+    # -- status ----------------------------------------------------------------
+    def _publish_status(self) -> None:
+        fresh = time.monotonic() - self._last_frame < self.p.stale_s
+        error = IMPORT_ERROR or ("" if fresh else f"no frames on {self.p.image_topic}")
+        status = {
+            "camera": {
+                "available": fresh and not IMPORT_ERROR,
+                "mode": self.mode, "fps": self.fps if fresh else 0.0, "error": error,
+                "color_found": self.color_found, "line_center": self._line_center,
+                "threshold": self.line_threshold, "line_row_1": self.line_row_1,
+                "line_row_2": self.line_row_2, "line_color": self.line_color,
+                "cv_drive": self.cv_drive,
+                "luma": None if self.luma is None else round(self.luma, 1),
+                "track_locked": self.track_locked, "track_follow": self.track_follow,
+                "cv_error": self.cv_error,
+            },
+            "night": {"available": self._lamp is not None, "on": self.night_on,
+                      "auto": self.night_auto,
+                      "luma": None if self.luma is None else round(self.luma, 1),
+                      "reason": self.night_reason, "error": self.night_error},
+        }
+        self.status.publish(status, OK if fresh else WARN, error or self.mode)
+
+    def shutdown(self) -> None:
+        if self._lamp is not None:
+            try:
+                self._set_lamp(False)
+            except Exception:
+                pass
+
+
+def main(args=None) -> None:
+    run(VisionNode, args)
+
+
+if __name__ == "__main__":
+    main()

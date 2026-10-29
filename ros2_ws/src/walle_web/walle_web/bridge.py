@@ -1,0 +1,920 @@
+"""
+The web console's view of the robot: the old firmware's Robot class, as a
+ROS node.
+
+One dispatcher serves the browser, the legacy :8888 WebSocket clients and
+the IR remote, so a command behaves identically wherever it came from.
+Command names from the original Adeept protocol are kept exactly; each one
+now becomes a ROS message, service call or parameter change instead of a
+direct hardware call.
+
+Driving: the bridge holds the manual drive state (direction, steering
+fraction, speed) and republishes it on /cmd_drive at 10 Hz while the driver
+is holding a control. The browser resends held controls every 500 ms; if it
+goes quiet for 1.5 s the bridge stops and centres ("link timeout"). If the
+bridge itself dies, the base node's 0.5 s watchdog stops the car.
+
+Telemetry: every node publishes a JSON status; this merges them into the
+exact dict the old UI reads, so index.html, simple.html and lidar.html are
+served unchanged (bar the mapping download link).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import socket
+import subprocess
+import threading
+import time
+
+from rcl_interfaces.msg import Parameter as ParameterMsg
+from rcl_interfaces.msg import ParameterType, ParameterValue
+from rcl_interfaces.srv import SetParameters
+from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.node import Node
+from sensor_msgs.msg import BatteryState, CompressedImage, Imu, LaserScan, Range
+from std_msgs.msg import String
+from std_srvs.srv import Trigger
+
+from walle_hardware.node_util import LATCHED, SENSOR, dumps
+from walle_interfaces.msg import CliffState, DriveCommand, GimbalCommand
+
+from . import config, mapping, wifi
+
+try:
+    import psutil
+except ImportError:  # pragma: no cover
+    psutil = None
+
+STATUS_NODES = ("base", "imu", "power", "sonar", "gimbal", "lidar", "leds", "buzzer",
+                "ir_remote", "oled", "behaviours", "vision", "scan_filter")
+STATUS_STALE_S = 5.0
+SERVO_AXES = {"pan": "pan", "tilt": "tilt"}
+NAN = float("nan")
+
+
+def local_ip() -> str:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.settimeout(0.2)
+            probe.connect(("8.8.8.8", 80))
+            return probe.getsockname()[0]
+    except OSError:
+        try:
+            return subprocess.check_output(["hostname", "-I"], text=True).split()[0]
+        except Exception:
+            return "127.0.0.1"
+
+
+def cpu_temperature() -> float:
+    try:
+        with open("/sys/class/thermal/thermal_zone0/temp", encoding="utf-8") as handle:
+            return round(int(handle.read().strip()) / 1000.0, 1)
+    except OSError:
+        return 0.0
+
+
+def _param(name: str, value) -> ParameterMsg:
+    if isinstance(value, bool):
+        v = ParameterValue(type=ParameterType.PARAMETER_BOOL, bool_value=value)
+    elif isinstance(value, int):
+        v = ParameterValue(type=ParameterType.PARAMETER_INTEGER, integer_value=value)
+    elif isinstance(value, float):
+        v = ParameterValue(type=ParameterType.PARAMETER_DOUBLE, double_value=value)
+    else:
+        v = ParameterValue(type=ParameterType.PARAMETER_STRING, string_value=str(value))
+    return ParameterMsg(name=name, value=v)
+
+
+class Bridge(Node):
+    def __init__(self) -> None:
+        super().__init__("web")
+        for name, attribute in config.PARAMETERS.items():
+            self.declare_parameter(name, getattr(config, attribute))
+            setattr(config, attribute, self.get_parameter(name).value)
+
+        self.speed = int(config.DEFAULT_SPEED)
+        self.drive_state = {"direction": "stop", "steer": 0.0}
+        self.manual_active = False
+        self.started_at = time.monotonic()
+        self.last_command_at = time.monotonic()
+        self.last_event = ""
+        self._low_warned_at = 0.0
+        self._lock = threading.RLock()
+
+        self.statuses: dict[str, tuple[dict, float]] = {}
+        self.cliff: tuple[CliffState, float] | None = None
+        self.front_range: tuple[Range, float] | None = None
+        self.scan: LaserScan | None = None
+        self.imu_tilt = (0.0, 0.0)
+        self.frame: bytes | None = None
+        self.frame_condition = threading.Condition()
+
+        self.drive_pub = self.create_publisher(DriveCommand, "/cmd_drive", 10)
+        self.behaviour_pub = self.create_publisher(String, "/behaviour/mode", 10)
+        self.vision_pub = self.create_publisher(String, "/vision/command", 10)
+        self.gimbal_pub = self.create_publisher(GimbalCommand, "/gimbal/cmd", 10)
+        self.leds_pub = self.create_publisher(String, "/leds/command", 10)
+        self.buzzer_pub = self.create_publisher(String, "/buzzer/command", 10)
+        self.ui_state_pub = self.create_publisher(String, "/walle/ui_state", LATCHED)
+
+        for name in STATUS_NODES:
+            self.create_subscription(String, f"/{name}/status",
+                                     lambda m, n=name: self._on_status(n, m), LATCHED)
+        self.create_subscription(CliffState, "/cliff/state", self._on_cliff, SENSOR)
+        self.create_subscription(Range, "/range/front", self._on_range, SENSOR)
+        self.create_subscription(LaserScan, "/scan", self._on_scan, SENSOR)
+        self.create_subscription(Imu, "/imu/data", self._on_imu, SENSOR)
+        self.create_subscription(BatteryState, "/battery", self._on_battery, 10)
+        self.create_subscription(CompressedImage, "/vision/image/compressed", self._on_frame, SENSOR)
+        self.create_subscription(String, "/ir/key", self._on_ir_key, 10)
+        self.create_subscription(String, "/vision/motion", self._on_motion, 10)
+
+        self._service_clients: dict[str, object] = {}
+        self._client_group = ReentrantCallbackGroup()
+        self.wifi = wifi.manager()
+        self.recorder = mapping.BagRecorder(self)
+        self.create_timer(0.1, self._drive_tick)
+        self.create_timer(1.0, self._slow_tick)
+
+    # ======================================================================
+    # ROS plumbing
+    # ======================================================================
+    def _client(self, kind, name: str):
+        # Clients live in their own reentrant group: a reply must be
+        # processable while a timer or subscription callback is running,
+        # or a Flask thread waiting on it would stall until the timeout.
+        if name not in self._service_clients:
+            self._service_clients[name] = self.create_client(kind, name,
+                                                     callback_group=self._client_group)
+        return self._service_clients[name]
+
+    def _call(self, kind, name: str, request, timeout: float = 3.0):
+        """Blocking call from a Flask thread; the executor spins elsewhere."""
+        client = self._client(kind, name)
+        if not client.wait_for_service(timeout_sec=0.5):
+            return None, f"{name} not available -- is that node running?"
+        future = client.call_async(request)
+        done = threading.Event()
+        future.add_done_callback(lambda _f: done.set())
+        if not done.wait(timeout):
+            return None, f"{name} timed out"
+        return future.result(), ""
+
+    def call_trigger(self, name: str) -> dict:
+        result, error = self._call(Trigger, name, Trigger.Request())
+        if result is None:
+            return {"status": "error", "message": error}
+        return {"status": "ok" if result.success else "error", "message": result.message}
+
+    def set_params(self, node: str, values: dict) -> str:
+        """Set parameters on another node; '' on success, else why not."""
+        request = SetParameters.Request(parameters=[_param(k, v) for k, v in values.items()])
+        result, error = self._call(SetParameters, f"/{node}/set_parameters", request)
+        if result is None:
+            return error
+        reasons = [r.reason for r in result.results if not r.successful]
+        return "; ".join(reasons)
+
+    def _say(self, publisher, text: str) -> None:
+        publisher.publish(String(data=text))
+
+    def leds(self, text: str) -> None:
+        self._say(self.leds_pub, text)
+
+    def buzzer(self, text: str) -> None:
+        self._say(self.buzzer_pub, text)
+
+    def vision(self, text: str) -> None:
+        self._say(self.vision_pub, text)
+
+    def behaviour(self, mode: str) -> None:
+        self._say(self.behaviour_pub, mode)
+
+    def gimbal(self, mode: int, pan: float = NAN, tilt: float = NAN, speed: float = 0.0) -> None:
+        self.gimbal_pub.publish(GimbalCommand(mode=mode, pan=float(pan), tilt=float(tilt),
+                                              speed=float(speed)))
+
+    # -- caches ------------------------------------------------------------
+    def _on_status(self, name: str, msg: String) -> None:
+        try:
+            self.statuses[name] = (json.loads(msg.data), time.monotonic())
+        except ValueError:
+            pass
+
+    def node_status(self, name: str) -> dict:
+        """A node's latest status, or {} if it is not running."""
+        data, received = self.statuses.get(name, ({}, 0.0))
+        return data if time.monotonic() - received < STATUS_STALE_S else {}
+
+    def _on_cliff(self, msg: CliffState) -> None:
+        self.cliff = (msg, time.monotonic())
+
+    def _on_range(self, msg: Range) -> None:
+        self.front_range = (msg, time.monotonic())
+
+    def _on_scan(self, msg: LaserScan) -> None:
+        self.scan = msg
+        pitch, roll = self.imu_tilt
+        self.recorder.note_scan(max(abs(pitch), abs(roll)) > config.MAP_TILT_LIMIT_DEG)
+
+    def _on_imu(self, msg: Imu) -> None:
+        q = msg.orientation
+        roll = math.degrees(math.atan2(2 * (q.w * q.x + q.y * q.z), 1 - 2 * (q.x * q.x + q.y * q.y)))
+        pitch = math.degrees(math.asin(max(-1.0, min(1.0, 2 * (q.w * q.y - q.z * q.x)))))
+        self.imu_tilt = (pitch, roll)
+
+    def _on_frame(self, msg: CompressedImage) -> None:
+        with self.frame_condition:
+            self.frame = bytes(msg.data)
+            self.frame_condition.notify_all()
+
+    def _on_battery(self, msg: BatteryState) -> None:
+        now = time.monotonic()
+        if (msg.power_supply_health == BatteryState.POWER_SUPPLY_HEALTH_DEAD
+                and now - self._low_warned_at > 60):
+            self._low_warned_at = now
+            self.last_event = f"battery low: {msg.voltage:.2f} V"
+            self.get_logger().warning(self.last_event)
+            self.buzzer("alert")
+            self.leds("flash 255 40 0 0.4")
+
+    def _on_motion(self, msg: String) -> None:
+        self.last_event = f"motion detected at {msg.data}"
+        self.buzzer("beep")
+
+    def _on_ir_key(self, msg: String) -> None:
+        try:
+            key = json.loads(msg.data)
+        except ValueError:
+            return
+        action, pressed = key.get("action", ""), bool(key.get("pressed"))
+        momentary = {"forward": ("forward", "DS"), "backward": ("backward", "DS"),
+                     "left": ("irLeft", "TS"), "right": ("irRight", "TS")}
+        if action in momentary:
+            self.execute(momentary[action][0 if pressed else 1])
+            return
+        if not pressed:
+            return
+        if action == "night_toggle":
+            self.vision("night toggle")
+            return
+        singles = {"stop": "stop", "home": "home", "buzzer": "beep", "buzzer_tune": "song",
+                   "buzzer_alert": "alert", "buzzer_mute": "mute", "night_auto": "night_auto",
+                   "wifi_ap": "wifi_ap", "wifi_auto": "wifi_auto",
+                   "lights_toggle": "lights_toggle", "lights_breathe": "lights_breathe",
+                   "lights_police": "police", "lights_rainbow": "lights_rainbow",
+                   "lights_flow": "lights_flow", "lights_off": "lights_off",
+                   "speed_up": "speed_up", "speed_down": "speed_down"}
+        if action in singles:
+            self.execute(singles[action])
+
+    # ======================================================================
+    # Driving
+    # ======================================================================
+    def cliff_safe(self) -> bool:
+        """Same test as the base node's guard, so a refused press can say
+        why instead of silently doing nothing."""
+        if self.cliff is None or time.monotonic() - self.cliff[1] > 0.5:
+            return False
+        msg = self.cliff[0]
+        if msg.bypassed:
+            return True
+        latched = self.node_status("base").get("cliff", {}).get("latched", False)
+        return msg.healthy and not (msg.detected or msg.below or latched)
+
+    def cliff_reason(self) -> str:
+        """Why forward is refused, in the order the operator should act on.
+        The latch comes before the sensor's own fault because it outlives the
+        trip: once the beam is back over floor there is nothing detected,
+        and the real answer is that the car has not backed away yet."""
+        if self.cliff is None:
+            return "cliff sensor silent (power node not running?)"
+        msg = self.cliff[0]
+        if msg.detected:
+            return "cliff ahead"
+        if self.node_status("base").get("cliff", {}).get("latched"):
+            return (f"cliff latch held -- reverse {config.CLIFF_CLEAR_REVERSE_M * 100:.0f} cm "
+                    "or send cliffReset")
+        return msg.fault or "cliff sensor unavailable"
+
+    def apply_drive(self) -> None:
+        direction = self.drive_state["direction"]
+        signed = {"forward": self.speed, "backward": -self.speed}.get(direction, 0)
+        steer = float(self.drive_state["steer"])
+        self.manual_active = bool(signed or steer)
+        msg = DriveCommand(speed=float(signed), steer=steer, source="web")
+        msg.header.stamp = self.get_clock().now().to_msg()
+        self.drive_pub.publish(msg)
+
+    def _drive_tick(self) -> None:
+        if not self.manual_active:
+            return
+        now = time.monotonic()
+        # Stop manual forward driving at an edge, and say why. The base node
+        # refuses the throttle regardless; this also clears the held
+        # "forward" so the car does not resume on its own.
+        # No dispatcher lock here: a Flask thread may hold it while waiting
+        # on a service reply, and single assignments are atomic anyway.
+        if self.drive_state["direction"] == "forward" and not self.cliff_safe():
+            self.drive_state["direction"] = "stop"
+            reason = self.cliff_reason()
+            if self.last_event != reason:
+                self.get_logger().warning(f"stopping forward drive: {reason}")
+            self.last_event = reason
+        # The UI resends held controls every 500 ms, so 1.5 s of silence
+        # means the link or the browser has gone, not the driver.
+        if now - self.last_command_at > config.COMMAND_WATCHDOG_SECONDS:
+            self.drive_state = {"direction": "stop", "steer": 0.0}
+            self.last_event = "link timeout, motors stopped"
+        self.apply_drive()
+
+    def _slow_tick(self) -> None:
+        self.recorder.check()
+        self.ui_state_pub.publish(String(data=dumps({"mode": self.mode(),
+                                                     "wifi": self.wifi.status()})))
+
+    def stop_autonomy(self) -> None:
+        self.behaviour("none")
+        self.vision("mode none")
+
+    def mode(self) -> str:
+        behaviour = self.node_status("behaviours").get("mode", "none")
+        if behaviour != "none":
+            return behaviour
+        return self.node_status("vision").get("camera", {}).get("mode", "none")
+
+    # ======================================================================
+    # Command dispatch
+    # ======================================================================
+    def execute(self, command) -> dict:
+        if isinstance(command, dict):
+            return self._execute_structured(command)
+        if not isinstance(command, str):
+            return {"status": "error", "message": "unsupported command type"}
+        command = command.strip()
+        if not command:
+            return {"status": "error", "message": "empty command"}
+        self.last_command_at = time.monotonic()
+        head = command.split()[0]
+        argument = command[len(head):].strip()
+        with self._lock:
+            handler = EXACT.get(command)
+            if handler:
+                return handler(self) or {"status": "ok"}
+            handler = PREFIX.get(head)
+            if handler:
+                return handler(self, argument) or {"status": "ok"}
+            # legacy forms with the value glued on, e.g. "SiLeft2"
+            for prefix, legacy in GLUED.items():
+                rest = command[len(prefix):].strip()
+                if command.startswith(prefix) and rest.isdigit():
+                    return legacy(self, rest) or {"status": "ok"}
+        return {"status": "error", "message": f"unknown command: {command}"}
+
+    def _execute_structured(self, payload: dict) -> dict:
+        title = payload.get("title") or payload.get("type")
+        data = payload.get("data")
+        if title == "findColorSet" and isinstance(data, (list, tuple)) and len(data) >= 3:
+            self.vision(f"color {int(data[0])} {int(data[1])} {int(data[2])}")
+            return {"status": "ok", "title": "findColorSet"}
+        if title == "trackSelect" and isinstance(data, dict):
+            self.behaviour("none")
+            self.vision("mode trackObject")
+            self.vision(f"select {float(data.get('x', 0.5))} {float(data.get('y', 0.5))}")
+            return {"status": "ok"}
+        if title == "servo" and isinstance(data, dict):
+            axis = SERVO_AXES.get(str(data.get("name")))
+            if axis is None:
+                return {"status": "error", "message": "unknown servo"}
+            angle = float(data.get("angle", 90))
+            self.gimbal(GimbalCommand.MOVE, pan=angle if axis == "pan" else NAN,
+                        tilt=angle if axis == "tilt" else NAN)
+            return {"status": "ok"}
+        if title == "drive" and isinstance(data, dict):
+            # {"speed": -100..100, "steer": -1..1} for scripted clients. One
+            # message: resend at least every 0.5 s or the base node stops.
+            self.drive_pub.publish(DriveCommand(speed=float(data.get("speed", 0)),
+                                                steer=float(data.get("steer", 0)),
+                                                source="script"))
+            return {"status": "ok"}
+        if title == "leds" and isinstance(data, dict):
+            self.leds(f"solid {int(data.get('r', 0))} {int(data.get('g', 0))} {int(data.get('b', 0))}")
+            return {"status": "ok"}
+        return {"status": "error", "message": f"unknown payload: {title}"}
+
+    # ======================================================================
+    # Telemetry and health
+    # ======================================================================
+    def _down(self, name: str, **extra) -> dict:
+        return {"available": False, "error": f"{name} node not running",
+                "fault": f"{name} node not running", **extra}
+
+    def telemetry(self) -> dict:
+        base = self.node_status("base")
+        power = self.node_status("power")
+        gimbal = self.node_status("gimbal")
+        vision = self.node_status("vision")
+        behaviours = self.node_status("behaviours") or {"mode": "none", "detail": "", "distance": None}
+        sonar = self.node_status("sonar") or {"healthy": False, "fault": "sonar node not running"}
+
+        distance = behaviours.get("distance")
+        if distance is None and self.front_range and time.monotonic() - self.front_range[1] < 1.0:
+            value = self.front_range[0].range
+            distance = round(value * 100.0, 1) if math.isfinite(value) else None
+
+        cliff = dict(power.get("cliff") or {"enabled": True, "healthy": False,
+                                            "fault": "power node not running"})
+        cliff.update({"latched": base.get("cliff", {}).get("latched", False),
+                      "blocks_forward": base.get("cliff", {}).get("blocks_forward", True)})
+
+        encoders = dict(base.get("encoders") or self._down("base", blocked={}))
+        odometry = base.get("odometry") or self._down("base")
+        encoders["pose"] = {"x": odometry.get("x"), "y": odometry.get("y"),
+                            "heading_deg": odometry.get("heading_deg")}
+        lidar = self.node_status("lidar") or {"enabled": True, "available": False,
+                                              "fault": "lidar node not running"}
+
+        return {
+            "uptime": round(time.monotonic() - self.started_at, 1),
+            "ip": local_ip(),
+            "speed": self.speed,
+            "drive": dict(self.drive_state),
+            "motors": base.get("motors") or {"left": 0, "right": 0, "steer_deg": 0,
+                                             "refused": "base node not running"},
+            "battery": power.get("battery") or {"available": False, "voltage": 0.0,
+                                                "percent": 0, "low": False},
+            "distance": distance,
+            "mode": self.mode(),
+            "behaviour": behaviours,
+            "ranger": sonar,
+            "camera": vision.get("camera") or self._down("vision", mode="none", fps=0),
+            "servos": gimbal.get("servos", {}),
+            "servo_home": gimbal.get("servo_home", {}),
+            "leds": self.node_status("leds") or self._down("leds", mode="?"),
+            "switches": {"state": {}, "blocked": {}},
+            "imu": self.node_status("imu") or self._down("imu"),
+            "encoders": encoders,
+            "cliff": cliff,
+            "lidar": lidar,
+            "odometry": odometry,
+            "mapping": self.recorder.status(),
+            "drive_loop": base.get("drive_loop", {}),
+            "steering": base.get("steering", {}),
+            "ir": self.node_status("ir_remote") or self._down("ir_remote"),
+            "night": vision.get("night") or self._down("vision"),
+            "wifi": self.wifi.status(),
+            "cpu_temp": cpu_temperature(),
+            "cpu": psutil.cpu_percent() if psutil else 0.0,
+            "ram": psutil.virtual_memory().percent if psutil else 0.0,
+            "last_event": self.last_event,
+            "nodes": {name: bool(self.node_status(name)) for name in STATUS_NODES},
+        }
+
+    def health_items(self) -> list[dict]:
+        """Every piece of hardware, in roughly power-on order. Absent on
+        purpose (disabled in config) reports ok, not failed."""
+        def item(name, ok, detail):
+            return {"name": name, "ok": bool(ok), "detail": str(detail or "")}
+
+        base = self.node_status("base")
+        power = self.node_status("power")
+        sonar = self.node_status("sonar")
+        lidar = self.node_status("lidar")
+        vision = self.node_status("vision").get("camera", {})
+        imu = self.node_status("imu")
+        leds = self.node_status("leds")
+        ir = self.node_status("ir_remote")
+        oled = self.node_status("oled")
+        pwm = base.get("pwm", {})
+        enc = base.get("encoders", {})
+        battery = power.get("battery", {})
+        cliff = power.get("cliff", {})
+        steering = base.get("steering", {})
+        items = [
+            item("PCA9685 servo/motor driver", pwm.get("available"),
+                 pwm.get("error") or ("0x5F" if pwm else "base node not running")),
+            item("IMU (MPU6050)", imu.get("available"), imu.get("error")
+                 or (f"pitch {imu.get('pitch')} roll {imu.get('roll')}" if imu
+                     else "imu node not running")),
+            item("Battery ADC", battery.get("available"),
+                 f"{battery.get('voltage')} V ({battery.get('percent')}%)" if battery
+                 else "power node not running"),
+            item("Wheel encoders", enc.get("available"),
+                 "; ".join(f"{k}: {v}" for k, v in (enc.get("blocked") or {}).items())
+                 or (f"L {enc['counts']['left']}  R {enc['counts']['right']} counts"
+                     if enc.get("counts") else "base node not running")),
+            item("Steering servo", bool(steering) and pwm.get("available"),
+                 f"channel {steering.get('channel')}, "
+                 f"{base.get('motors', {}).get('steer_deg', 0):.0f} deg" if steering
+                 else "base node not running"),
+            item("Cliff sensor", (not cliff.get("enabled", True)) or cliff.get("healthy"),
+                 "disabled in config" if cliff.get("enabled") is False
+                 else (cliff.get("fault") or f"{cliff.get('voltage')} V") if cliff
+                 else "power node not running"),
+        ]
+        for which in ("front", "rear"):
+            side = sonar.get(which, {})
+            items.append(item(f"{which.title()} sonar", side.get("healthy"),
+                              side.get("fault") or (f"{side.get('distance')} cm" if side
+                                                    else "sonar node not running")))
+        items += [
+            item("Lidar", lidar.get("available"),
+                 lidar.get("fault") or (f"{lidar.get('rate_hz')} Hz" if lidar
+                                        else "lidar node not running")),
+            item("Camera", vision.get("available"), vision.get("error") or f"{vision.get('fps')} fps"),
+            item("WS2812 lights", leds.get("available"), leds.get("error") or leds.get("mode")
+                 or "leds node not running"),
+            item("IR receiver", ir.get("available"), ir.get("error") or ("ready" if ir
+                                                                         else "ir node not running")),
+            item("OLED panel", oled.get("available"), oled.get("error") or oled.get("controller")
+                 or "oled node not running"),
+        ]
+        from .audio import link as audio_link
+        health = audio_link().health()
+        reason = health.get("reason", "")
+        items.append(item("Audio", health.get("available") or reason == "disabled in config",
+                          reason))
+        return items
+
+    def lidar_view(self) -> dict:
+        """Everything the /lidar page draws. Angles are the C1's own
+        (clockwise, its zero mark), as the page expects."""
+        status = self.node_status("lidar")
+        base = self.node_status("base")
+        mask = self.node_status("scan_filter")
+        self_mm = float(mask.get("fallback_m", 0.22)) * 1000.0
+        points, nearest, own = [], None, 0
+        scan = self.scan
+        if scan is not None:
+            angle = scan.angle_min
+            for r, q in zip(scan.ranges, scan.intensities or [0.0] * len(scan.ranges)):
+                if math.isfinite(r):
+                    c1 = (-math.degrees(angle)) % 360.0
+                    mm = r * 1000.0
+                    points.append([round(c1, 2), round(mm), int(q)])
+                    if mm < self_mm:
+                        own += 1
+                    elif nearest is None or mm < nearest[1]:
+                        nearest = (c1, mm)
+                angle += scan.angle_increment
+        return {
+            "count": status.get("rotations", 0),
+            "hz": status.get("rate_hz", 0.0),
+            "points": points,
+            "nearest": None if nearest is None else {"angle": round(nearest[0], 1),
+                                                     "mm": round(nearest[1])},
+            "own_points": own,
+            "blind": status.get("blind", []),
+            "self_mm": self_mm,
+            "offset": base.get("laser_yaw_deg") or 0.0,
+            "info": {**status.get("info", {}), "port": status.get("port", "")},
+            "error": "" if status.get("available") else (status.get("fault")
+                                                         or "lidar node not running"),
+            "resyncs": status.get("resyncs", 0),
+        }
+
+    def frames(self):
+        """Multipart JPEG chunks for the MJPEG stream."""
+        boundary = b"--frame\r\nContent-Type: image/jpeg\r\n\r\n"
+        last = None
+        while True:
+            with self.frame_condition:
+                if self.frame is last:
+                    self.frame_condition.wait(timeout=2.0)
+                frame = self.frame
+            if frame is None or frame is last:
+                continue
+            last = frame
+            yield boundary + frame + b"\r\n"
+
+
+# ===========================================================================
+# Handlers. Each takes the bridge (and the argument string for PREFIX ones)
+# and returns a result dict, or None for {"status": "ok"}.
+# ===========================================================================
+def _drive(direction: str | None = None, steer: float | None = None):
+    def handler(b: Bridge):
+        # A forward press is REFUSED at an edge, not accepted and cancelled
+        # a tick later: pressing forward repeatedly used to ratchet the robot
+        # over the edge a bruise at a time.
+        if direction == "forward" and not b.cliff_safe():
+            b.last_event = f"forward refused: {b.cliff_reason()}"
+            b.drive_state["direction"] = "stop"
+            b.apply_drive()
+            return
+        if direction is not None:
+            b.drive_state["direction"] = direction
+        if steer is not None:
+            b.drive_state["steer"] = steer
+        b.apply_drive()
+    return handler
+
+
+def _ir_steer(sign: int):
+    return lambda b: _drive(steer=sign * float(config.IR_STEER_FRACTION))(b)
+
+
+def _steer(b: Bridge, argument: str):
+    """steer <-1..1>: fraction of the usable lock, positive left."""
+    try:
+        fraction = max(-1.0, min(1.0, float(argument)))
+    except ValueError:
+        return {"status": "error", "message": "steer takes -1..1"}
+    b.drive_state["steer"] = fraction
+    b.apply_drive()
+    return {"status": "ok", "steer": fraction}
+
+
+def _set_speed(b: Bridge, argument: str):
+    try:
+        b.speed = max(0, min(100, int(float(argument))))
+    except ValueError:
+        return {"status": "error", "message": "speed must be a number"}
+    b.apply_drive()
+    return {"status": "ok", "speed": b.speed}
+
+
+def _speed_change(delta: int):
+    def handler(b: Bridge):
+        b.speed = max(10, min(100, b.speed + delta))
+        b.apply_drive()
+        return {"status": "ok", "speed": b.speed}
+    return handler
+
+
+_CAL_PARAMS = {"center": "steering.center_us", "left": "steering.left_lock_us",
+               "right": "steering.right_lock_us"}
+_CAL_KEYS = {"center": "center_us", "left": "left_lock_us", "right": "right_lock_us"}
+
+
+def _steer_cal(b: Bridge, argument: str):
+    """steerCal <center|left|right> <pulse us>: live calibration from the
+    UI's sliders. The base node stops the car and points the wheels at that
+    pulse so it can be judged."""
+    parts = argument.split()
+    try:
+        which, pulse = parts[0], float(parts[1])
+    except (IndexError, ValueError):
+        return {"status": "error", "message": "usage: steerCal <center|left|right> <us>"}
+    if which not in _CAL_PARAMS:
+        return {"status": "error", "message": "expected center, left or right"}
+    b.drive_state = {"direction": "stop", "steer": 0.0}
+    b.apply_drive()
+    error = b.set_params("base", {_CAL_PARAMS[which]: float(round(pulse))})
+    if error:
+        return {"status": "error", "message": error}
+    steering = dict(b.node_status("base").get("steering", {}))
+    steering[_CAL_KEYS[which]] = int(round(pulse))
+    return {"status": "ok", "steering": steering}
+
+
+def _steer_cal_result(name: str, key: str):
+    def handler(b: Bridge):
+        result = b.call_trigger(name)
+        if result["status"] != "ok":
+            return result
+        try:
+            return {"status": "ok", key: json.loads(result["message"])}
+        except ValueError:
+            return result
+    return handler
+
+
+def _stop_all(b: Bridge):
+    b.drive_state = {"direction": "stop", "steer": 0.0}
+    b.stop_autonomy()
+    b.gimbal(GimbalCommand.STOP)
+    b.apply_drive()
+
+
+def _jog(axis: str, direction: int):
+    def handler(b: Bridge):
+        b.gimbal(GimbalCommand.JOG, pan=direction if axis == "pan" else NAN,
+                 tilt=direction if axis == "tilt" else NAN)
+    return handler
+
+
+def _behaviour(mode: str):
+    def handler(b: Bridge):
+        b.vision("mode none")
+        b.behaviour(mode)
+    return handler
+
+
+def _cv_mode(mode: str):
+    def handler(b: Bridge):
+        b.behaviour("none")
+        b.vision(f"mode {mode}")
+    return handler
+
+
+def _track_centre(b: Bridge):
+    """Switch to tracking and lock the centre of frame in one step."""
+    b.behaviour("none")
+    b.vision("mode trackObject")
+    b.vision("centre")
+
+
+def _lights_toggle(b: Bridge):
+    if b.node_status("leds").get("mode", "off") == "off":
+        b.leds("breathe 40 70 200")
+    else:
+        b.leds("off")
+
+
+def _servo_absolute(b: Bridge, argument: str):
+    parts = argument.split()
+    if len(parts) != 2:
+        return {"status": "error", "message": "usage: servo <name> <angle>"}
+    axis = SERVO_AXES.get(parts[0])
+    if axis is None:
+        return {"status": "error", "message": f"unknown servo '{parts[0]}'"}
+    try:
+        angle = float(parts[1])
+    except ValueError:
+        return {"status": "error", "message": "angle must be a number"}
+    b.gimbal(GimbalCommand.MOVE, pan=angle if axis == "pan" else NAN,
+             tilt=angle if axis == "tilt" else NAN)
+
+
+def _trim(b: Bridge, argument: str, delta: float):
+    gimbal = b.node_status("gimbal")
+    channels = gimbal.get("channels", {"pan": 2, "tilt": 4})
+    by_channel = {str(v): k for k, v in channels.items()}
+    axis = argument if argument in channels else by_channel.get(argument.strip())
+    if axis is None:
+        return {"status": "error", "message": "unknown servo"}
+    b.gimbal(GimbalCommand.TRIM, pan=delta if axis == "pan" else 0.0,
+             tilt=delta if axis == "tilt" else 0.0)
+    channel = channels[axis]
+    home = float(gimbal.get("servo_home", {}).get(str(channel), 90.0)) + delta
+    return {"status": "ok", "channel": channel, "home": home}
+
+
+def _save_trim(b: Bridge, _argument: str = ""):
+    result = b.call_trigger("/gimbal/save_home")
+    b.gimbal(GimbalCommand.HOME)
+    if result["status"] != "ok":
+        return result
+    return {"status": "ok", "saved": b.node_status("gimbal").get("servo_home", {})}
+
+
+def _reset_trim(b: Bridge):
+    result = b.call_trigger("/gimbal/reset_home")
+    return result if result["status"] != "ok" else {"status": "ok",
+                                                     "home": {"2": 90.0, "4": 90.0}}
+
+
+def _lights_solid(b: Bridge, argument: str):
+    parts = argument.split()
+    if len(parts) != 3:
+        return {"status": "error", "message": "usage: lights_solid <r> <g> <b>"}
+    b.leds(f"solid {' '.join(parts)}")
+
+
+def _brightness(b: Bridge, argument: str):
+    try:
+        b.leds(f"brightness {int(argument)}")
+    except ValueError:
+        return {"status": "error", "message": "brightness must be 0-255"}
+
+
+def _cv_number(word: str):
+    def handler(b: Bridge, argument: str):
+        try:
+            value = int(float(argument))
+        except ValueError:
+            return {"status": "error", "message": "expected a number"}
+        b.vision(f"{word} {value}")
+    return handler
+
+
+def _scan(_b: Bridge):
+    from walle_hardware.drivers import i2c
+    return {"status": "ok", "devices": [f"0x{a:02X}" for a in i2c.scan()]}
+
+
+def _no_switches(_b: Bridge):
+    return {"status": "error", "message": "no LED/switch ports are wired on this car"}
+
+
+def _wifi_mode(mode: str):
+    def handler(b: Bridge):
+        ok, message = b.wifi.set_mode(mode)
+        return {"status": "ok" if ok else "error", "mode": message}
+    return handler
+
+
+EXACT = {
+    # driving
+    "forward": _drive(direction="forward"),
+    "backward": _drive(direction="backward"),
+    "DS": _drive(direction="stop"),
+    "left": _drive(steer=1.0),          # full usable lock while held
+    "right": _drive(steer=-1.0),
+    "TS": _drive(steer=0.0),            # turn stop: wheels straight
+    "irLeft": _ir_steer(+1),
+    "irRight": _ir_steer(-1),
+    "steerCalSave": _steer_cal_result("/base/steering_save", "saved"),
+    "steerCalRevert": _steer_cal_result("/base/steering_revert", "steering"),
+    "stop": _stop_all,
+    "coast": lambda b: b.call_trigger("/base/coast"),
+    # Release the cliff latch by hand -- for when the robot has been lifted
+    # and moved, so the encoders never saw it back away from the edge.
+    "cliffReset": lambda b: b.call_trigger("/base/cliff_reset"),
+    "mapRecordStart": lambda b: b.recorder.start(),
+    "mapRecordStop": lambda b: b.recorder.stop(),
+    "odomReset": lambda b: b.call_trigger("/base/odom_reset"),
+    "speed_up": _speed_change(+10),
+    "speed_down": _speed_change(-10),
+    # camera gimbal (original names)
+    "lookleft": _jog("pan", -1),
+    "lookright": _jog("pan", +1),
+    "LRstop": _jog("pan", 0),
+    "up": _jog("tilt", -1),
+    "down": _jog("tilt", +1),
+    "UDstop": _jog("tilt", 0),
+    "home": lambda b: b.gimbal(GimbalCommand.HOME),
+    # switch ports: nothing is wired to them on this car
+    **{f"Switch_{n}_{s}": _no_switches for n in (1, 2, 3) for s in ("on", "off")},
+    # behaviours (original names kept, clearer aliases added)
+    "automatic": _behaviour("avoid"),
+    "automaticOff": lambda b: b.behaviour("none"),
+    "avoid": _behaviour("avoid"),
+    "KD": _behaviour("keepDistance"),
+    "keepDistance": _behaviour("keepDistance"),
+    "keepDistanceOff": lambda b: b.behaviour("none"),
+    "steadyCamera": _behaviour("steady"),
+    "steadyCameraOff": lambda b: b.behaviour("none"),
+    # vision
+    "findColor": _cv_mode("findColor"),
+    "motionGet": _cv_mode("watchDog"),
+    "CVFL": _cv_mode("findlineCV"),
+    "trackObject": _cv_mode("trackObject"),
+    "trackClear": lambda b: b.vision("clear"),
+    "trackCentre": _track_centre,
+    "trackCenter": _track_centre,
+    "trackFollowOn": lambda b: b.vision("follow on"),
+    "trackFollowOff": lambda b: b.vision("follow off"),
+    "stopCV": _stop_all,
+    "cvDriveOn": lambda b: b.vision("drive on"),
+    "cvDriveOff": lambda b: b.vision("drive off"),
+    # lights
+    "police": lambda b: b.leds("police"),
+    "policeOff": lambda b: b.leds("breathe 40 70 200"),
+    "lights_off": lambda b: b.leds("off"),
+    "lights_breathe": lambda b: b.leds("breathe 40 70 200"),
+    "lights_rainbow": lambda b: b.leds("rainbow"),
+    "lights_flow": lambda b: b.leds("flowing"),
+    "lights_toggle": _lights_toggle,
+    # buzzer
+    "beep": lambda b: b.buzzer("beep"),
+    "alert": lambda b: b.buzzer("alert"),
+    "song": lambda b: b.buzzer("song"),
+    "mute": lambda b: b.buzzer("mute"),
+    # calibration and info
+    "PWMINIT": lambda b: b.gimbal(GimbalCommand.HOME),
+    "PWMD": _reset_trim,
+    "trim_save": _save_trim,
+    "trim_reset": _reset_trim,
+    "get_info": lambda b: {"status": "ok", "title": "get_info", "data": b.telemetry()},
+    "i2c_scan": _scan,
+    "imu_calibrate": lambda b: b.call_trigger("/imu/calibrate"),
+    # night vision
+    "night_on": lambda b: b.vision("night on"),
+    "night_off": lambda b: b.vision("night off"),
+    "night_auto": lambda b: b.vision("night auto"),
+    "night_manual": lambda b: b.vision("night manual"),
+    # wifi mode -- bindable to the remote so it works with no network at all
+    "wifi_ap": _wifi_mode("ap"),
+    "wifi_auto": _wifi_mode("auto"),
+    "wifi_client": _wifi_mode("client"),
+}
+
+PREFIX = {
+    "wsB": _set_speed,
+    "speed": _set_speed,
+    "steer": _steer,
+    "steerCal": _steer_cal,
+    "servo": _servo_absolute,
+    "SiLeft": lambda b, a: _trim(b, a, -1.0),
+    "SiRight": lambda b, a: _trim(b, a, +1.0),
+    "PWMMS": _save_trim,
+    "lights_solid": _lights_solid,
+    "brightness": _brightness,
+    "CVFLColorSet": _cv_number("line_color"),
+    "CVFLL1": _cv_number("line_row_1"),
+    "CVFLL2": _cv_number("line_row_2"),
+    "CVFLSP": _cv_number("threshold"),
+    "threshold": _cv_number("threshold"),
+}
+
+# The Adeept clients send "SiLeft2" with no space; accept both spellings.
+GLUED = {
+    "SiLeft": lambda b, a: _trim(b, a, -1.0),
+    "SiRight": lambda b, a: _trim(b, a, +1.0),
+    "PWMMS": _save_trim,
+    "wsB": _set_speed,
+}

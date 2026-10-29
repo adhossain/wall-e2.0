@@ -1,0 +1,18 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>walle_tools</name>
+  <version>3.0.0</version>
+  <description>Wall-E re-calibration tools: lidar self mask, cliff threshold, IMU level and yaw sign, live sensor readout.</description>
+  <maintainer email="adhossain@gmail.com">adhossain</maintainer>
+  <license>MIT</license>
+  <depend>rclpy</depend>
+  <depend>std_msgs</depend>
+  <depend>sensor_msgs</depend>
+  <depend>tf2_ros</depend>
+  <depend>walle_interfaces</depend>
+  <depend>walle_hardware</depend>
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

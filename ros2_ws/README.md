@@ -1,0 +1,168 @@
+# Wall-E on ROS 2 Jazzy
+
+The RaspTank2 firmware (`oldfirmware/`, Raspberry Pi OS Trixie) migrated to
+ROS 2 Jazzy on Ubuntu 24.04. Same robot: Pi 4, Adeept Robot HAT V3, Hiwonder
+Ackermann chassis, RPLIDAR C1. Same web console, same command names.
+
+Read `../oldfirmware/docs/ros2-migration.md` first: it says which numbers
+carry over (the drivetrain) and which must be measured again (everything
+positional). This README assumes you have.
+
+## Setup
+
+```bash
+cd ~/wall-e/ros2_ws
+src/walle_bringup/scripts/setup_pi.sh      # apt, boot config, groups, netplan, build, service
+sudo reboot                                # if it says so
+sudo systemctl start walle
+journalctl -u walle -f
+```
+
+Console: `https://<pi>:5000` (plain `http://` redirects). By hand instead of
+the service:
+
+```bash
+source /opt/ros/jazzy/setup.bash && source install/setup.bash
+ros2 launch walle_bringup robot.launch.py            # lidar_driver:=rplidar, web:=false, ...
+```
+
+**This Pi already runs `wall-e-camera.service`** (camera_ros from
+`~/ros2_ws`), which owns the camera and publishes `/camera/image_raw`. The
+launch file uses that stream and does not start a second camera_ros
+(`start_camera:=false`, the default). On a robot without that service, pass
+`start_camera:=true`.
+
+## Packages
+
+| Package | What |
+|---|---|
+| `walle_interfaces` | `DriveCommand`, `GimbalCommand`, `CliffState` |
+| `walle_hardware` | one node per device, plus the drivers ported from `hal/` |
+| `walle_behaviors` | `behaviours` (avoid / keepDistance / steady), `vision` (camera modes, night vision), `scan_filter` (lidar self mask) |
+| `walle_web` | the old control pages and `/api`, bridged onto ROS; audio, Wi-Fi, `:8888` protocol, mapping |
+| `walle_bringup` | launch file, `config/walle.yaml`, URDF, systemd unit, setup script, netplan |
+| `walle_tools` | `lidar_mask`, `cliff_cal`, `imu_level`, `sensor_watch` |
+
+Every tunable from `config.py` is in `walle_bringup/config/walle.yaml`,
+marked MEASURED or REDO. Values measured on the robot (from the UI or the
+tools) go to `~/.walle/calibration.json` and override the YAML at start-up.
+The old `~/.rasptank/calibration.json` is deliberately not read.
+
+## The single choke point
+
+Every path that moves the car ends in the **base node** (`walle_hardware/base_node.py`):
+
+```
+web UI ─┐
+IR      ├─► /cmd_drive (DriveCommand: throttle %, steer fraction) ─┐
+behaviours, line-follow ─┘                                         ├─► base: cliff guard ─► sonar+lidar guard ─► [stall guard] ─► motors/servo
+nav2 / teleop ──────────► /cmd_vel (Twist: m/s, rad/s) ────────────┘
+```
+
+The guards are re-checked on every control tick (50 Hz) and on every cliff
+reading (~80 Hz), not only when a command arrives. Commands must keep
+coming: the base brakes and centres after 0.5 s without one, so a crashed
+bridge or behaviour stops the car.
+
+## Topics
+
+| Topic | Type | From |
+|---|---|---|
+| `/odom` + TF `odom→base_link` | nav_msgs/Odometry | base (encoders for distance, gyro for heading) |
+| `/joint_states` | sensor_msgs/JointState | base (rear wheels), gimbal (pan/tilt) |
+| `/imu/data` | sensor_msgs/Imu | imu (already in body axes: +z yaw = left) |
+| `/battery` | sensor_msgs/BatteryState | power |
+| `/cliff/state` | walle_interfaces/CliffState | power |
+| `/range/front`, `/range/rear` | sensor_msgs/Range (+inf no echo, NaN fault) | sonar |
+| `/scan` → `/scan_filtered` | sensor_msgs/LaserScan | lidar → scan_filter |
+| `/camera/image_raw` → `/vision/image/compressed` | Image → JPEG | camera_ros → vision |
+| `/<node>/status` | std_msgs/String JSON | every node (what the console shows) |
+| `/diagnostics` | diagnostic_msgs | every node |
+
+## Old firmware → ROS 2
+
+| Old | New |
+|---|---|
+| `hal/motors.py`, `steering.py`, `encoders.py`, `odometry.py`, `drive.py` | `base` node |
+| `hal/cliff.py`, `adc.py` | `power` node (the cliff *latch* moved to `base`: it needs the encoders) |
+| `hal/imu.py` | `imu` node |
+| `hal/gpio_devices.py` | `sonar`, `buzzer` nodes (gpiozero replaced by lgpio) |
+| `hal/servos.py` | `gimbal` node |
+| `hal/lidar.py` | `lidar` node (same C1 driver) or `rplidar_ros` |
+| `hal/leds.py`, `oled.py`, `ir.py` | `leds`, `oled`, `ir_remote` nodes |
+| `behaviours.py` | `behaviours` node |
+| `vision/camera.py`, `nightvision.py` | `vision` node (frames from camera_ros) |
+| `robot.py`, `server.py`, `ws_compat.py`, `wifi.py`, `hal/audio.py` | `web` node |
+| `mapping/recorder.py` (JSONL) | rosbag2 (MCAP), started from the same Mapping panel |
+| `config.py` | `config/walle.yaml` + URDF |
+| `rasptank.service` | `walle.service` |
+| `tools/lidar_mask.py`, `cliff_cal.py` | `walle_tools` (read topics, no need to stop the robot) |
+| `tools/cliff_live`, `sonar_check`, `enc_watch` | `ros2 run walle_tools sensor_watch` |
+| `tools/selftest.py`, `sensor_check.py` | `/api/health`, `/diagnostics` |
+| `tools/steer_cal.py` | web UI: Drive > Calibrate steering |
+| `tools/ir_learn.py` | web UI: IR remote panel |
+
+Not ported, because the drivetrain did not move and the doc says carry the
+numbers over: `encoder_cal.py`, `speed_cal.py`, `drift_cal.py`,
+`gyro_cal.py`, `motor_diag.py`. They live in `oldfirmware/` if needed.
+
+## Calibration: redo everything positional
+
+In this order, with the stack running:
+
+1. **Steering** (centre, both lock pulses): web UI > Calibrate steering > Save.
+   Then measure both lock angles from the turning circle
+   (`atan(wheelbase / radius)` at the rear-axle centre) and put them in
+   `walle.yaml` (`steering.left_lock_deg`, `right_lock_deg`).
+2. **IMU**: `ros2 run walle_tools imu_level`. It checks the yaw sign (turn
+   left by hand: it must read positive) and saves the level offsets.
+   **Do this before trusting odometry.**
+3. **Lidar pose**: measure x, y and height of the scan centre from the rear
+   axle centre; put them in `urdf/walle.urdf` (`laser_joint`). Forward offset
+   is the joint's yaw: put a wall dead ahead and check the `/lidar` page.
+4. **Lidar self mask**: `ros2 run walle_tools lidar_mask`, in clear space,
+   sweeping the gimbal. Until then everything within 0.22 m is masked.
+5. **Cliff threshold**: `ros2 run walle_tools cliff_cal`, on a charged pack,
+   over every floor and a real edge.
+6. **Sonar** heights and positions: URDF `front_sonar_joint`, `rear_sonar_joint`.
+   Add the bumper setback to `collision.min_cm`.
+7. **Lidar-to-bumper overhangs**: `lidar_guard.front_overhang_m`, `rear_overhang_m`.
+
+Restart after each saved value: `sudo systemctl restart walle`.
+
+## What behaves differently
+
+- **Cliff sensor removed?** Set both `power.cliff.enabled: false` and
+  `base.cliff.guard: false`. With only the first, the base sees a silent
+  sensor and refuses forward, which is the safe failure.
+- **Guards act continuously**, on every source including `/cmd_vel`. Before,
+  the robot loop re-checked only manual forward driving.
+- **IMU**: a full mounting rotation (`mount_rpy_deg`, default upside down)
+  replaces `IMU_GYRO_SIGN`, so all three axes are in body frame.
+- **Odometry without an IMU** falls back to steering kinematics and says so
+  (`heading_source`) instead of switching off.
+- **Stall detection** runs in the base for every mode, not just avoid.
+  `stall.guard: true` makes it refuse that direction until you reverse.
+- **IR remote**: holding a drive button no longer times out after 1.5 s.
+- **Line following** stops when the line is lost (it used to ask for a spin,
+  which the car refused anyway).
+- **Scripted `{"title":"drive"}`** clients must resend at least every 0.5 s.
+- **Map downloads** are zipped rosbags. Replay into slam_toolbox on the
+  laptop with `ros2 bag play` (T-011).
+
+## Known gaps
+
+- **Wi-Fi fallback AP** needs NetworkManager (`nmcli`). Ubuntu server uses
+  netplan/networkd, so the panel reports it unavailable. The Pi Zero
+  `usb-link` profile was converted to netplan (`netplan/60-usb-link.yaml`).
+- **Heading hold** is ported but OFF: at 50 Hz one PCA9685 step is coarser
+  than the drift it would correct (doc §2). Fix the alignment first (T-093p).
+- **Not yet run against the hardware.** Every node has been launched on this
+  Pi and fails soft without its drivers; the web console, video and command
+  path were tested end to end. First drive: car on blocks, check `sensor_watch`.
+
+## Tests
+
+```bash
+python3 -m pytest src/walle_hardware/test      # steering, guards, encoders, IR, lidar parser, ...
+```

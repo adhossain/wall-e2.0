@@ -1,0 +1,27 @@
+# Reference copy. scripts/setup_pi.sh installs it with the user and paths
+# filled in, at /etc/systemd/system/walle.service.
+[Unit]
+Description=Wall-E robot (ROS 2 Jazzy)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+Group=@USER@
+SupplementaryGroups=dialout video
+WorkingDirectory=@WS@
+Environment=PYTHONUNBUFFERED=1
+Environment=RCUTILS_COLORIZED_OUTPUT=0
+EnvironmentFile=-/etc/default/walle
+ExecStart=/bin/bash -c 'source /opt/ros/jazzy/setup.bash && source @WS@/install/setup.bash && exec ros2 launch walle_bringup robot.launch.py'
+# Centre the steering whenever the stack stops, crash included -- a dead
+# process leaves the servo holding its last angle.
+ExecStopPost=/bin/bash -c 'source /opt/ros/jazzy/setup.bash && source @WS@/install/setup.bash && ros2 run walle_hardware steering_centre'
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

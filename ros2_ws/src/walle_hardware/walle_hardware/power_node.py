@@ -1,0 +1,299 @@
+"""
+ADS1115 at 0x48: battery voltage on A0, the Sharp GP2Y0A21 cliff sensor on
+A1. Publishes /battery (sensor_msgs/BatteryState) and /cliff/state
+(walle_interfaces/CliffState, once per conversion, ~80 Hz).
+
+Both sensors share one chip, and a conversion is a MUX write, a wait and a
+read; interleave two of those and the battery voltage comes back labelled
+as a cliff reading, which looks exactly like a drop. So this one node owns
+the chip, and one thread does every conversion in turn.
+
+CLIFF SENSOR. Higher voltage means closer: floor reads high, a drop low.
+The threshold is only valid for one beam path, and the sensor was moved for
+the ROS2 build -- re-measure with walle_tools' cliff_cal and the result
+lands in calibration.json. The old mount (~10 cm up, 30-45 deg forward,
+beam path ~13 cm) gave floors 1.31-1.38 V, a table edge <= 0.18 V and a
+threshold of 0.86 V; that is kept only as a provisional default.
+
+    beam lands ahead of the bumper            spare budget
+    brake slide from full speed      -9 cm
+    travel while confirming 4 samples         ~49 ms
+
+FLAT BATTERY. The Sharp runs off the 5 V rail; as the 2S pack sags the rail
+droops and the reading collapses toward the threshold, producing false
+cliffs. Below cliff_min_battery_v the guard switches OFF (bypassed=True)
+rather than believing bad data. That is the owner's choice and the trade is
+real: below it the car drives forward with NO fall protection, and the UI
+flashes to say so. Hysteresis stops it flapping at the edge.
+
+BATTERY. Divider is 4k/1k (5:1), not the 3k/1k the HAT V3.1 schematic
+shows; plus a 2.6% correction measured against a meter at the terminals.
+The gauge reads LOADED voltage -- this pack sags ~0.4 V the moment the
+switch closes -- so "full" is 7.7 V, not 8.4.
+"""
+
+from __future__ import annotations
+
+import math
+import statistics
+import threading
+import time
+from collections import deque
+
+from sensor_msgs.msg import BatteryState
+from rclpy.node import Node
+
+from walle_interfaces.msg import CliffState
+
+from . import calibration
+from .drivers import i2c
+from .drivers.adc import make_adc
+from .node_util import ERROR, OK, SENSOR, WARN, StatusPublisher, declare, run
+
+DEFAULTS = {
+    "i2c_bus": 1,
+    "adc_type": "ads1115",
+    "address": 0x48,
+    "adc_vref": 5.05,                    # ADS7830 only
+    # -- battery
+    "battery.channel": 0,
+    "battery.divider_top": 4000.0,
+    "battery.divider_bottom": 1000.0,
+    "battery.calibration": 7.70 / 7.50,
+    "battery.full_v": 7.7,
+    "battery.empty_v": 6.0,
+    "battery.warn_v": 6.4,
+    "battery.poll_s": 2.0,
+    # -- cliff
+    "cliff.enabled": True,
+    "cliff.channel": 1,
+    "cliff.threshold_v": 0.86,           # PROVISIONAL: overridden by calibration.json
+    "cliff.confirm_samples": 4,
+    "cliff.max_plausible_v": 1.70,
+    "cliff.noise_limit_fraction": 0.10,
+    "cliff.min_battery_v": 7.00,
+    "cliff.restore_battery_v": 7.20,
+    "status_hz": 2.0,
+}
+
+
+class PowerNode(Node):
+    def __init__(self) -> None:
+        super().__init__("power")
+        self.p = declare(self, DEFAULTS)
+        saved = calibration.read().get("cliff", {})
+        self.threshold = float(saved.get("threshold_v", self.p.cliff_threshold_v))
+        if saved:
+            self.get_logger().info(f"cliff threshold {self.threshold:.3f} V from calibration.json")
+
+        i2c.configure(self.p.i2c_bus)
+        self.adc = make_adc(self.p.adc_type, self.p.address, self.p.adc_vref)
+        divider = self.p.battery_divider_bottom / (self.p.battery_divider_top
+                                                   + self.p.battery_divider_bottom)
+        self.ratio = self.p.battery_calibration / divider
+
+        # battery
+        self.samples: deque[float] = deque(maxlen=9)
+        self.voltage = 0.0
+        self.percent = 0
+        self.low = False
+        # cliff
+        self.cliff_voltage = math.nan
+        self.detected = False
+        self.healthy = False
+        self.bypassed = False
+        self.fault = "no reading yet" if self.p.cliff_enabled else "disabled in config"
+        self.spikes = 0
+        self._below = 0
+        self._above = 0
+        self._window: deque[float] = deque(maxlen=20)
+
+        self.battery_pub = self.create_publisher(BatteryState, "/battery", 10)
+        self.cliff_pub = self.create_publisher(CliffState, "/cliff/state", SENSOR)
+        self.status = StatusPublisher(self, f"ADC at 0x{self.p.address:02X}")
+        self.create_timer(1.0 / self.p.status_hz, self._publish_status)
+
+        if not self.adc.available:
+            self.fault = i2c.IMPORT_ERROR or f"ADC not available at 0x{self.p.address:02X}"
+            self.get_logger().error(f"{self.fault} -- no battery reading, and the cliff "
+                                    "guard will refuse forward driving")
+            return
+        self._running = True
+        self._thread = threading.Thread(target=self._loop, name="adc", daemon=True)
+        self._thread.start()
+
+    # -- the one thread that talks to the chip --------------------------------
+    def _loop(self) -> None:
+        next_battery = 0.0
+        misses = 0
+        while self._running:
+            now = time.monotonic()
+            if now >= next_battery:
+                self._read_battery()
+                # Fill the filter quickly at start-up so the UI has a reading
+                # within a second rather than ten.
+                filling = len(self.samples) < self.samples.maxlen
+                next_battery = now + (0.3 if filling else self.p.battery_poll_s)
+            if not self.p.cliff_enabled:
+                time.sleep(0.05)
+                continue
+            voltage = self.adc.read_voltage(self.p.cliff_channel)
+            if voltage is None:
+                misses += 1
+                if misses > 10:
+                    self.healthy = False
+                    self.fault = "ADC not responding"
+                    self._publish_cliff(False)
+                time.sleep(0.02)
+                continue
+            misses = 0
+            self._cliff_sample(voltage)
+
+    def _read_battery(self) -> None:
+        pin = self.adc.read_voltage(self.p.battery_channel)
+        if pin is None:
+            return
+        self.samples.append(pin * self.ratio)
+        if len(self.samples) < 3:
+            return
+        # A motor stall injects noise into the 5 V rail; median-filter it so
+        # the low-battery alarm does not cry wolf every time the wheels bite.
+        median = statistics.median(self.samples)
+        kept = [v for v in self.samples if abs(v - median) < 0.8] or [median]
+        self.voltage = sum(kept) / len(kept)
+        span = self.p.battery_full_v - self.p.battery_empty_v
+        self.percent = int(max(0, min(100, round((self.voltage - self.p.battery_empty_v)
+                                                 / span * 100.0))))
+        self.low = self.voltage < self.p.battery_warn_v
+        self._update_bypass()
+
+        msg = BatteryState()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.voltage = float(self.voltage)
+        msg.percentage = self.percent / 100.0
+        msg.present = True
+        msg.power_supply_technology = BatteryState.POWER_SUPPLY_TECHNOLOGY_LION
+        msg.power_supply_status = BatteryState.POWER_SUPPLY_STATUS_DISCHARGING
+        msg.power_supply_health = (BatteryState.POWER_SUPPLY_HEALTH_DEAD if self.low
+                                   else BatteryState.POWER_SUPPLY_HEALTH_GOOD)
+        msg.design_capacity = math.nan
+        msg.capacity = math.nan
+        msg.charge = math.nan
+        msg.current = math.nan
+        msg.temperature = math.nan
+        self.battery_pub.publish(msg)
+
+    def _update_bypass(self) -> None:
+        if not self.voltage:
+            return                      # no battery reading: leave the guard on
+        if not self.bypassed and self.voltage < self.p.cliff_min_battery_v:
+            self.bypassed = True
+            self.get_logger().warning(
+                f"CLIFF GUARD OFF: battery {self.voltage:.2f} V is below "
+                f"{self.p.cliff_min_battery_v:.2f} V, the Sharp's reading cannot be "
+                "trusted. No fall protection.")
+        elif self.bypassed and self.voltage >= self.p.cliff_restore_battery_v:
+            self.bypassed = False
+            self.get_logger().info(f"cliff guard back on: battery {self.voltage:.2f} V")
+
+    def _cliff_sample(self, voltage: float) -> None:
+        # The GP2Y0A21 emits spurious high spikes when nothing is in range. A
+        # spike decodes as "something very close", i.e. solid floor, so over
+        # an edge the sensor would alternate between genuine low readings and
+        # false floor. Anything well above the floor reading is discarded.
+        if voltage > self.p.cliff_max_plausible_v:
+            self.spikes += 1
+            return
+        self.cliff_voltage = voltage
+        self._window.append(voltage)
+        threshold = self.threshold
+        confirm = self.p.cliff_confirm_samples
+
+        # An erratic reading is a wiring fault. Only judged on a full window
+        # that is ALL floor: a window spanning a genuine edge holds both
+        # ~1.3 V and ~0.15 V, and used to make the sensor condemn its own
+        # wiring every time it found a real cliff. The limit is proportional
+        # to the reading, because driving vibration alone is 2-3% of it.
+        if len(self._window) == self._window.maxlen and min(self._window) >= threshold:
+            mean = statistics.fmean(self._window)
+            spread = statistics.pstdev(self._window)
+            if spread > mean * self.p.cliff_noise_limit_fraction:
+                if self.healthy:
+                    self.get_logger().warning(f"cliff sensor is thrashing (sd {spread:.4f} V "
+                                              f"on a {mean:.2f} V floor)")
+                self.healthy = False
+                self.fault = "erratic reading -- check the Sharp's wiring on ADS1115 A1"
+            else:
+                if not self.healthy:
+                    self.get_logger().info(f"cliff sensor steady (sd {spread:.4f} V)")
+                self.healthy = True
+                self.fault = ""
+
+        below = voltage < threshold
+        if below:
+            self._below += 1
+            self._above = 0
+            if self._below >= confirm and not self.detected:
+                self.detected = True
+                self.get_logger().warning(f"cliff detected: {voltage:.3f} V below "
+                                          f"{threshold:.2f} V for {self._below} readings")
+        else:
+            self._above += 1
+            self._below = 0
+            # Clearing needs the same confirmation as tripping, so one stray
+            # reflection cannot make the edge go away.
+            if self.detected and self._above >= confirm:
+                self.detected = False
+                self.get_logger().info(f"cliff sensor sees floor again: {voltage:.3f} V")
+        self._publish_cliff(below)
+
+    def _publish_cliff(self, below: bool) -> None:
+        msg = CliffState()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.voltage = float(self.cliff_voltage)
+        msg.threshold = float(self.threshold)
+        msg.below = below
+        msg.detected = self.detected
+        msg.healthy = self.healthy
+        msg.bypassed = self.bypassed
+        msg.fault = "" if self.healthy else self.fault
+        msg.spikes = self.spikes
+        msg.battery_voltage = float(self.voltage) if self.voltage else math.nan
+        msg.min_battery_v = float(self.p.cliff_min_battery_v)
+        msg.restore_battery_v = float(self.p.cliff_restore_battery_v)
+        self.cliff_pub.publish(msg)
+
+    def _publish_status(self) -> None:
+        status = {
+            "battery": {"available": self.adc.available, "voltage": round(self.voltage, 2),
+                        "percent": self.percent, "low": self.low},
+            "cliff": {"enabled": self.p.cliff_enabled, "bypassed": self.bypassed,
+                      "battery_v": round(self.voltage, 2) if self.voltage else None,
+                      "min_battery_v": self.p.cliff_min_battery_v,
+                      "restore_battery_v": self.p.cliff_restore_battery_v,
+                      "detected": self.detected, "healthy": self.healthy,
+                      "fault": "" if self.healthy else self.fault,
+                      "voltage": None if math.isnan(self.cliff_voltage)
+                      else round(self.cliff_voltage, 3),
+                      "threshold": self.threshold, "spikes": self.spikes},
+        }
+        if not self.adc.available:
+            level, message = ERROR, self.fault
+        elif self.low:
+            level, message = WARN, f"battery low: {self.voltage:.2f} V"
+        elif self.p.cliff_enabled and not self.healthy:
+            level, message = WARN, f"cliff: {self.fault}"
+        else:
+            level, message = OK, f"{self.voltage:.2f} V"
+        self.status.publish(status, level, message)
+
+    def shutdown(self) -> None:
+        self._running = False
+
+
+def main(args=None) -> None:
+    run(PowerNode, args)
+
+
+if __name__ == "__main__":
+    main()
