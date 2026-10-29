@@ -159,7 +159,28 @@ LIDAR_HEIGHT_M = 0.16            # scan plane above the floor
 # begin. 150 clears the robot by 25 mm and discards nothing real. The gap is
 # wide enough that anything from 130 to 290 would do, so this is not
 # sensitive -- re-check only if the mast or wiring changes.
-LIDAR_SELF_M = 0.15              # nearer than this is the robot's own mast/wiring
+# Raised from 0.15 on 2026-10-28: the collision guard started refusing to
+# move with the sonar reporting 60 cm of clear floor, because six lidar
+# returns sat at 150-158 mm in a narrow band at bearing -21 to -25 deg --
+# the robot's own structure, just outside the old cutoff. The morning's
+# histogram stopped at 125 mm, so something moved; the camera gimbal is the
+# likely candidate, and it can move again. 0.22 clears the 175-200 mm band
+# and still leaves the gap before real returns at 275 mm.
+LIDAR_SELF_M = 0.22              # fallback when no mask is measured
+# A single radius is the wrong shape for this problem. The robot's own
+# structure reaches different distances in different directions -- measured
+# 2026-10-28, from 26 mm at some bearings to 142 mm at others -- so one
+# number is either too small somewhere (the robot sees itself and refuses
+# to move, which happened) or too large everywhere else (a third of the
+# forward fan went blind at 22 cm, so avoidance chose a wall over a gap).
+#
+# LIDAR_SELF_MASK is a per-bearing radius in metres, LIDAR_MASK_STEP_DEG
+# wide, starting at -180. Measured by tools/lidar_mask.py with the car in
+# clear space and stored in calibration.json, so it is data rather than
+# source. None falls back to LIDAR_SELF_M everywhere.
+LIDAR_MASK_STEP_DEG = 5
+LIDAR_MASK_MARGIN_M = 0.03       # added to every measured bearing
+LIDAR_SELF_MASK: list[float] | None = None
 LIDAR_MAX_RANGE_M = 12.0         # C1 spec: 12 m on white, ~6 m on black
 LIDAR_STALE_S = 0.5
 LIDAR_BLIND_WINDOW = 20          # rotations (~2 s) used to judge blind sectors
@@ -533,6 +554,27 @@ COLLISION_SENSOR_LATENCY_S = 0.12  # one interleaved front+rear cycle
 # so failing closed on it would strand the robot in the middle of an empty
 # room. Set this True to fail closed on that case as well.
 COLLISION_BLOCK_ON_FAULT = False
+
+# --- lidar as a second pair of eyes for the collision guard ---------------
+# Added 2026-10-28 after the car drove into a wall under "avoid obstacles"
+# with the sonar reporting clear the whole way: ultrasound reflects away
+# from an angled surface instead of coming back, and the sonar logged no
+# missed echoes, so nothing looked wrong. A laser scatters off the same
+# wall and sees it. The two sensors fail on different things -- lidar is
+# blind to glass and mirrors, sonar is not -- so the guard takes whichever
+# reports the SMALLER clearance and either one can stop the car.
+#
+# It also covers the turn, which the sonar cannot: the front sonar stares
+# straight ahead while the car curves out of its beam, so the sector
+# widens by however far the heading will swing before the car can stop.
+LIDAR_GUARD = True
+LIDAR_GUARD_HALF_WIDTH_DEG = 25.0  # half-sector when running straight
+# Distance from the LIDAR to the bumper faces. Lidar ranges are measured
+# from the lidar, which sits 10 cm ahead of the rear axle, so they are not
+# bumper distances. UNMEASURED -- these are deliberately generous, which
+# makes the guard stop early rather than late. Measure and correct.
+LIDAR_FRONT_M = 0.14
+LIDAR_REAR_M = 0.16
 # --------------------------------------------------------------------------
 # Camera
 # --------------------------------------------------------------------------
@@ -611,7 +653,36 @@ AVOID_TURN_SPEED = 35       # pivot speed when looking for a gap
 AVOID_CLEAR_CM = 55         # further than this: cruise
 AVOID_SLOW_CM = 35          # closer than this: drop to the slow speed
 AVOID_STOP_CM = 22          # closer than this: stop and back off
-AVOID_LOOK_TIME_S = 0.35    # pivot duration per look
+AVOID_LOOK_TIME_S = 0.35    # kept for the old API; the car does not pivot
+# The car cannot turn in place, so "look around" is done with the lidar --
+# which sees left, ahead and right at once, without moving at all -- and
+# getting out of a dead end is a three-point turn instead of a pivot.
+AVOID_SECTOR_DEG = 45       # bearing of the rear look sector
+AVOID_SECTOR_WIDTH_DEG = 30 # half-width of a look sector
+# Finding a way out is a fan scan, not a left-vs-right vote. Two fixed
+# sectors at +/-45 made the robot turn into a wall because its own
+# structure leaked into one of them and looked like an obstacle, and
+# because a gap at +20 or +70 was invisible to both.
+AVOID_FAN_DEG = 75          # scan this far either side of straight ahead
+AVOID_FAN_STEP_DEG = 15     # resolution of the scan
+AVOID_FAN_WIDTH_DEG = 20    # half-width of each probe
+# Having chosen a way out, keep going that way for a while. Re-deciding
+# every cycle made it alternate left-right-left on noisy readings and sit
+# in one place steering back and forth.
+AVOID_COMMIT_S = 3.0
+AVOID_REVERSE_S = 1.2       # minimum reverse leg of the three-point turn
+AVOID_REVERSE_MAX_S = 4.0   # ... and the most it will reverse in one go
+AVOID_FORWARD_S = 1.2       # forward leg
+AVOID_STEER_FRACTION = 1.0  # how hard to steer in the turn, 0..1 of lock
+# Stuck detection. Nothing on this car sees an obstacle below ~12 cm, and
+# the lidar is blind to glass, so the beams can all report clear while the
+# bumper is hard against something. The encoders catch every one of those:
+# if the wheels are being driven and the car is not moving, it is blocked.
+# Grace period first, because the motors take a moment to overcome the
+# deadband and the car to start rolling.
+AVOID_STALL_GRACE_S = 0.5
+AVOID_STALL_WINDOW_S = 0.7  # judged over this much driving
+AVOID_STALL_M = 0.015       # moved less than this in the window = stuck
 AVOID_REAR_STOP_CM = 15     # rear clearance before reversing; behaviours used
                             # to back up blind, which is what the rear HC-SR04
                             # was fitted for
@@ -728,11 +799,25 @@ def load_calibration() -> dict:
         except (TypeError, ValueError):
             continue
     _apply_steering_calibration(data.get("steering", {}))
+    _apply_lidar_mask(data.get("lidar_mask", {}))
     return data
 
 
 # Steering pulses saved from the UI's calibration sliders override the
 # defaults above. Keys match hal/steering.py's calibration().
+def _apply_lidar_mask(saved: dict) -> None:
+    """Per-bearing self radii measured by tools/lidar_mask.py."""
+    global LIDAR_SELF_MASK, LIDAR_MASK_STEP_DEG
+    radii = saved.get("radii_m")
+    step = saved.get("step_deg")
+    if not isinstance(radii, list) or not radii or not step:
+        return
+    if abs(len(radii) * step - 360) > 1e-6:
+        return                       # does not tile the circle; ignore it
+    LIDAR_MASK_STEP_DEG = step
+    LIDAR_SELF_MASK = [float(r) for r in radii]
+
+
 _STEERING_KEYS = {"center_us": "STEER_CENTER_US",
                   "left_lock_us": "STEER_LEFT_LOCK_US",
                   "right_lock_us": "STEER_RIGHT_LOCK_US"}

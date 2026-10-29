@@ -18,7 +18,8 @@ import threading
 import time
 
 from . import config
-from .hal import cliff, gpio_devices, imu, motors, servos
+from .hal import (cliff, encoders, gpio_devices, imu, lidar, motors, servos,
+                  steering)
 
 log = logging.getLogger(__name__)
 
@@ -37,6 +38,11 @@ class BehaviourEngine(threading.Thread):
         self._wake = threading.Event()
         self._lock = threading.RLock()
         self._steady_base = None
+        self._stall_mark: float | None = None
+        self._stall_since = 0.0
+        self._commit_side: str | None = None
+        self._commit_until = 0.0
+        self._failed_turns = 0
 
     # -- control -----------------------------------------------------------
     def start_mode(self, mode: str) -> bool:
@@ -85,7 +91,7 @@ class BehaviourEngine(threading.Thread):
         self._wake.set()
 
     # -- shared movement helpers -------------------------------------------
-    def _back_off(self, speed: float, seconds: float) -> bool:
+    def _back_off(self, speed: float, seconds: float, steer: float = 0.0) -> bool:
         """Reverse for a while, watching the rear sensor.
 
         The behaviours used to back up blind, which is what the rear HC-SR04
@@ -95,15 +101,22 @@ class BehaviourEngine(threading.Thread):
         actually there.
         """
         ranger = gpio_devices.ranger()
-        motors.drive(-abs(speed), "mid")
+        motors.steer(-abs(speed), steering.angle_for_fraction(steer))
         deadline = time.time() + seconds
         while time.time() < deadline:
             if ranger.rear is not None:
                 behind = ranger.value("rear")
+                if behind is None:
+                    # The rear sonar on this car drops out intermittently.
+                    # Refusing to reverse without it strands the robot: the
+                    # three-point turn needs reverse, so a dead rear sonar
+                    # used to mean it could never get out of a dead end.
+                    # The lidar sees behind too -- that is what it is for.
+                    behind = self._lidar_behind_cm()
                 if behind is None or behind <= config.AVOID_REAR_STOP_CM:
                     motors.stop()
                     self.detail = ("something behind" if behind is not None
-                                   else "rear sensor unavailable")
+                                   else "nothing can see behind")
                     return False
             time.sleep(0.02)
         motors.stop()
@@ -123,6 +136,12 @@ class BehaviourEngine(threading.Thread):
         motors.drive(speed, "mid")
         deadline = time.time() + seconds
         while time.time() < deadline:
+            if self._stalled():
+                motors.stop()
+                self.detail = "stuck -- something no sensor can see"
+                log.warning("avoid: wheels driving but the car is not moving; "
+                            "treating it as an obstacle the sensors miss")
+                return False
             # Checked first and every 20 ms: the beam lands 22.3 cm ahead and
             # the tank slides 8 cm after braking, so the margin is real but
             # not generous. Sonar sees obstacles; only this sees a drop.
@@ -141,21 +160,178 @@ class BehaviourEngine(threading.Thread):
             time.sleep(0.02)
         return True
 
-    def _look_around(self) -> tuple[float, float]:
-        """Pivot each way and measure, returning (left_cm, right_cm)."""
-        ranger = gpio_devices.ranger()
-        motors.drive(config.AVOID_TURN_SPEED, "spinleft")
-        time.sleep(config.AVOID_LOOK_TIME_S)
-        motors.stop()
-        time.sleep(0.25)                     # let the readings settle
-        left = ranger.value() or 0.0
+    def _stalled(self) -> bool:
+        """Is the car being driven but not moving?
 
-        motors.drive(config.AVOID_TURN_SPEED, "spinright")
-        time.sleep(config.AVOID_LOOK_TIME_S * 2)
+        Catches what no beam can: a doorsill, a cable, a chair leg under the
+        scan plane, glass the lidar looks straight through.
+
+        The state lives on the engine, NOT in the caller, because _creep
+        drives in 0.2 s bursts and the first version restarted its clock on
+        every one -- so it never reached the window it needed and could
+        never fire at all. What matters is how long the car has gone without
+        moving, across however many bursts that spans.
+        """
+        try:
+            travelled = sum(encoders.device().distance()) / 2.0
+        except Exception:
+            self._stall_mark = None       # no encoders: judge nothing
+            return False
+        now = time.time()
+        if (self._stall_mark is None
+                or abs(travelled - self._stall_mark) >= config.AVOID_STALL_M):
+            self._stall_mark = travelled
+            self._stall_since = now
+            return False
+        return now - self._stall_since >= config.AVOID_STALL_WINDOW_S
+
+    def _stall_reset(self) -> None:
+        """Forget the stall history -- after a turn, or a mode change."""
+        self._stall_mark = None
+        self._stall_since = time.time()
+
+    def _lidar_behind_cm(self) -> float | None:
+        """Clearance behind from the lidar, in cm, or None if it cannot see."""
+        device = lidar.device()
+        if not device.available:
+            return None
+        nearest = device.nearest_in_sector(180.0, config.AVOID_SECTOR_WIDTH_DEG)
+        if nearest is None:
+            return config.LIDAR_MAX_RANGE_M * 100.0      # nothing in range
+        return max(0.0, nearest - config.LIDAR_REAR_M) * 100.0
+
+    def _best_gap(self) -> tuple[float, float]:
+        """(bearing, clearance_cm) of the most open direction ahead.
+
+        A fan of probes rather than a left/right pair: the open way out is
+        often not at +/-45, and a single blocked probe used to decide the
+        whole turn. Bearings are robot-frame, positive left.
+        """
+        device = lidar.device()
+        if not device.available:
+            return 0.0, 0.0
+        far = config.LIDAR_MAX_RANGE_M
+        step = config.AVOID_FAN_STEP_DEG
+        readings = []
+        for bearing in range(-config.AVOID_FAN_DEG, config.AVOID_FAN_DEG + 1, step):
+            found = device.nearest_in_sector(float(bearing), config.AVOID_FAN_WIDTH_DEG)
+            readings.append((float(bearing), far if found is None else found))
+
+        # Among the directions that are actually clear, take the one closest
+        # to straight ahead. Taking the roomiest instead means ties -- and
+        # "nothing in range" ties constantly -- are settled by whichever the
+        # loop happened to try first, which was always the hard-right end of
+        # the fan. That turned the robot hard right away from a gap sitting
+        # 15 degrees to its left.
+        clear_enough = config.AVOID_CLEAR_CM / 100.0
+        good = [(b, r) for b, r in readings if r >= clear_enough]
+        if good:
+            bearing, reach = min(good, key=lambda item: abs(item[0]))
+        else:
+            # Boxed in: nowhere is clear, so take the roomiest there is.
+            bearing, reach = max(readings, key=lambda item: item[1])
+        return bearing, reach * 100.0
+
+    def _look_around(self) -> tuple[float, float]:
+        """Clearance to the left and right, in cm, or (0, 0) if unknown.
+
+        The tracked version pivoted the robot to look each way. This chassis
+        cannot pivot, and does not need to: the lidar already sees every
+        direction at once, so looking costs nothing and the robot never has
+        to give up ground to find out where the space is.
+        """
+        device = lidar.device()
+        if not device.available:
+            return 0.0, 0.0
+        bearing = config.AVOID_SECTOR_DEG
+        width = config.AVOID_SECTOR_WIDTH_DEG
+        left = device.nearest_in_sector(+bearing, width)
+        right = device.nearest_in_sector(-bearing, width)
+        # None means nothing within range in that sector, i.e. wide open.
+        far = config.LIDAR_MAX_RANGE_M
+        return ((left if left is not None else far) * 100.0,
+                (right if right is not None else far) * 100.0)
+
+    def _reverse_until_clear(self, steer: float) -> bool:
+        """Reverse on lock until the way ahead opens, or the rear fills up.
+
+        Returns False only if it could not reverse at all. The caller wants
+        the nose swung off whatever it is facing; how long that takes
+        depends on how deep into the corner it got, so it is measured
+        rather than assumed.
+        """
+        ranger = gpio_devices.ranger()
+        device = lidar.device()
+        speed = config.AVOID_SLOW_SPEED
+        motors.steer(-abs(speed), steering.angle_for_fraction(steer))
+        started = time.time()
+        moved = False
+        while time.time() - started < config.AVOID_REVERSE_MAX_S:
+            if self.mode != "avoid":
+                break
+            behind = ranger.value("rear") if ranger.rear is not None else None
+            if behind is None:
+                behind = self._lidar_behind_cm()
+            if behind is not None and behind <= config.AVOID_REAR_STOP_CM:
+                break                      # out of room behind
+            moved = True
+            if time.time() - started >= config.AVOID_REVERSE_S:
+                # Far enough to be worth asking: has the nose come clear?
+                ahead = (device.nearest_in_sector(0.0, 25.0)
+                         if device.available else None)
+                if ahead is None or ahead * 100.0 > config.AVOID_CLEAR_CM:
+                    break
+            time.sleep(0.02)
         motors.stop()
-        time.sleep(0.25)
-        right = ranger.value() or 0.0
-        return left, right
+        self.detail = f"reversed {time.time() - started:.1f} s to swing clear"
+        return moved
+
+    def _turn_toward(self, side: str, bearing: float, clearance_cm: float) -> None:
+        """Three-point turn to swing the nose toward `side`.
+
+        A car rotates one way going forward and the other way going back for
+        the same steering angle, so the two legs use OPPOSITE lock and both
+        rotate the same way -- reverse on right lock then forward on left
+        lock both swing the nose left. Pivoting, which the tracks did here,
+        is refused by this chassis.
+        """
+        fraction = config.AVOID_STEER_FRACTION
+        toward = fraction if side == "left" else -fraction
+
+        # Reverse on opposite lock until the nose has actually swung clear,
+        # not for a fixed time. A fixed 1.2 s leg backs up about 15 cm,
+        # which is not enough to clear a corner -- so the forward leg was
+        # refused by the same wall every time and the car sat oscillating
+        # with half a metre of free space behind it. Reversing on lock is
+        # what rotates the car, so the thing to watch is the way ahead.
+        if not self._reverse_until_clear(-toward):
+            self.detail = "no room behind to turn"
+            self._failed_turns += 1
+            self._commit_side = None      # that way is no good, re-choose
+            return
+        # Then forward on the lock we want, with the guards watching.
+        motors.steer(config.AVOID_SLOW_SPEED, steering.angle_for_fraction(toward))
+        deadline = time.time() + config.AVOID_FORWARD_S
+        while time.time() < deadline and self.mode == "avoid":
+            if not cliff.sensor().safe_to_advance() or motors.blocked_reason():
+                break
+            time.sleep(0.02)
+        motors.stop()
+        steering.set_angle(0.0)
+        self._stall_reset()
+        # Did it buy us anything? If the way ahead is open now, the turn
+        # worked and the next approach starts fresh.
+        device = lidar.device()
+        ahead = device.nearest_in_sector(0.0, 25.0) if device.available else None
+        if ahead is None or ahead * 100.0 > config.AVOID_STOP_CM:
+            self._failed_turns = 0
+        else:
+            self._failed_turns += 1
+            if self._failed_turns >= 3:
+                # Three goes that way and still boxed in: try the other.
+                self._commit_side = "right" if side == "left" else "left"
+                self._commit_until = time.time() + config.AVOID_COMMIT_S
+                self._failed_turns = 0
 
     def _step_avoid(self) -> None:
         ranger = gpio_devices.ranger()
@@ -206,18 +382,27 @@ class BehaviourEngine(threading.Thread):
             if self._creep(config.AVOID_SLOW_SPEED, 0.2, config.AVOID_STOP_CM):
                 return
 
-        # Something is in the way: look both ways and take the roomier side.
+        # Something is in the way. Look both ways -- free, with the lidar --
+        # and three-point turn toward whichever side has more room.
         motors.stop()
-        self.detail = "looking for a gap"
-        left, right = self._look_around()
+        bearing, clearance = self._best_gap()
+        if clearance == 0.0:
+            # No lidar: nothing to choose between, and no way to look
+            # without driving somewhere. Back off and let the next tick try.
+            self.detail = "no lidar -- backing off"
+            self._back_off(config.AVOID_SLOW_SPEED, 0.6)
+            return
 
-        if left > right:
-            self.detail = f"turning left ({left:.0f} vs {right:.0f} cm)"
-            motors.drive(config.AVOID_TURN_SPEED, "spinleft")
-            time.sleep(config.AVOID_LOOK_TIME_S * 2)
+        now = time.time()
+        if self._commit_side and now < self._commit_until:
+            side = self._commit_side          # see it through, do not dither
         else:
-            self.detail = f"turning right ({right:.0f} vs {left:.0f} cm)"
-        motors.stop()
+            side = "left" if bearing > 0 else "right"
+            self._commit_side = side
+            self._commit_until = now + config.AVOID_COMMIT_S
+        self.detail = (f"gap {clearance:.0f} cm at {bearing:+.0f} deg, "
+                       f"going {side}")
+        self._turn_toward(side, bearing, clearance)
         time.sleep(0.15)
 
     # -- follow at a fixed distance ---------------------------------------

@@ -187,6 +187,39 @@ class Lidar(threading.Thread):
             "info": self.info,
         }
 
+    @staticmethod
+    def self_radius(bearing_deg: float) -> float:
+        """How far the robot's own structure reaches at this bearing."""
+        mask = config.LIDAR_SELF_MASK
+        if not mask:
+            return config.LIDAR_SELF_M
+        index = int((bearing_deg + 180.0) // config.LIDAR_MASK_STEP_DEG)
+        return mask[index % len(mask)]
+
+    def nearest_in_sector(self, centre_deg: float, half_width_deg: float) -> float | None:
+        """Nearest return within a bearing window, in metres, or None.
+
+        Bearings are robot-frame, counter-clockwise, 0 straight ahead. Points
+        inside LIDAR_SELF_M are the robot's own mast and wiring and are
+        skipped -- that radius was checked against the return histogram, see
+        config. A stale or missing scan returns None rather than a large
+        number, so a caller cannot mistake "not looking" for "clear".
+        """
+        latest = self.latest
+        if latest is None or not self.fresh:
+            return None
+        best = None
+        for angle, r in zip(latest.angles, latest.ranges):
+            if r <= 0.0:
+                continue
+            bearing = robot_bearing_deg(angle)
+            if r < self.self_radius(bearing):
+                continue
+            delta = (bearing - centre_deg + 180.0) % 360.0 - 180.0
+            if abs(delta) <= half_width_deg and (best is None or r < best):
+                best = r
+        return best
+
     def view(self) -> dict:
         """Everything the /lidar page draws, in one call."""
         latest = self.latest

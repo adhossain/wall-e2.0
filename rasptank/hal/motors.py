@@ -16,6 +16,7 @@ The tracked chassis this replaced is in the *.before-car-ui backups.
 from __future__ import annotations
 
 import logging
+import math
 import threading
 
 from . import pca9685, steering
@@ -136,6 +137,49 @@ def _stopping_cm(speed: float) -> float:
     return latency + brake
 
 
+def _lidar_clearance_cm(speed: float) -> float | None:
+    """Nearest lidar return in the path, as bumper clearance in cm, or None.
+
+    None means "not looking" -- no lidar, disabled, or a stale scan -- and
+    the caller must not read that as clear.
+
+    The sector is centred on the direction of travel and WIDENED by the
+    heading swing the car will make before it can stop, rather than being
+    swung to one side. Widening looks at both sides of the arc, so it errs
+    toward stopping early; swinging could point the sector past something
+    dead ahead.
+    """
+    if not getattr(config, "LIDAR_GUARD", False):
+        return None
+    try:
+        from . import lidar as lidar_module
+        device = lidar_module.device()
+        if not device.available:
+            return None
+
+        stop_m = (config.COLLISION_MIN_CM + _stopping_cm(speed)) / 100.0
+        swing = 0.0
+        angle = steering.current()
+        wheelbase = config.ACKERMANN_WHEELBASE_M
+        if angle and wheelbase:
+            radius = wheelbase / math.tan(math.radians(abs(angle)))
+            swing = math.degrees(stop_m / radius) if radius else 0.0
+
+        centre = 0.0 if speed > 0 else 180.0
+        half = config.LIDAR_GUARD_HALF_WIDTH_DEG + abs(swing)
+        nearest = device.nearest_in_sector(centre, min(90.0, half))
+        if nearest is None:
+            return None
+        overhang = config.LIDAR_FRONT_M if speed > 0 else config.LIDAR_REAR_M
+        return max(0.0, nearest - overhang) * 100.0
+    except Exception as exc:
+        global _guard_error
+        if str(exc) != _guard_error:
+            _guard_error = str(exc)
+            log.error("lidar guard failed, falling back to sonar alone: %s", exc)
+        return None
+
+
 def _collision_blocks(speed: float) -> tuple[bool, str]:
     """Refuse to drive into something the sonar can see.
 
@@ -170,17 +214,26 @@ def _collision_blocks(speed: float) -> tuple[bool, str]:
     except Exception:
         return False, ""
 
+    limit = config.COLLISION_MIN_CM + _stopping_cm(speed)
+    lidar_cm = _lidar_clearance_cm(speed)
+
     if distance is None:
         fault = ranger.status()[which]["fault"]
         # "no echo" is the pinned-at-max-range fault, which open floor
         # produces too. Everything else means the robot cannot see.
-        if "no echo" in fault and not config.COLLISION_BLOCK_ON_FAULT:
-            return False, ""
-        return True, f"{which} sonar unusable: {fault or 'no reading yet'}"
-
-    limit = config.COLLISION_MIN_CM + _stopping_cm(speed)
-    if distance <= limit:
+        blind = not ("no echo" in fault) or config.COLLISION_BLOCK_ON_FAULT
+        # A working lidar covers for a sonar that cannot see: that is the
+        # point of having two. Only stop for a blind sonar when the lidar
+        # is not answering either.
+        if blind and lidar_cm is None:
+            return True, f"{which} sonar unusable: {fault or 'no reading yet'}"
+    elif distance <= limit:
         return True, f"{which} obstacle at {distance:.0f} cm (limit {limit:.0f})"
+
+    # Whichever sees less wins. The sonar misses walls it meets at an angle;
+    # the lidar misses glass. Either one may be the only sensor that sees.
+    if lidar_cm is not None and lidar_cm <= limit:
+        return True, f"{which} obstacle at {lidar_cm:.0f} cm by lidar (limit {limit:.0f})"
     return False, ""
 
 
