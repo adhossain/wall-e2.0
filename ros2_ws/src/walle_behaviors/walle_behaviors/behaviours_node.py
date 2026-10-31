@@ -27,6 +27,7 @@ import math
 import threading
 import time
 
+from rcl_interfaces.msg import SetParametersResult
 from rclpy.node import Node
 from rclpy.time import Time
 from sensor_msgs.msg import Imu, LaserScan, Range
@@ -84,6 +85,7 @@ class BehavioursNode(Node):
     def __init__(self) -> None:
         super().__init__("behaviours")
         self.p = declare(self, DEFAULTS)
+        self.add_on_set_parameters_callback(self._on_params)
         self.mode = "none"
         self.detail = ""
         self.distance_cm: float | None = None
@@ -123,6 +125,12 @@ class BehavioursNode(Node):
         self.create_timer(0.1, self._republish)
         self.create_timer(0.5, self._publish_status)
         threading.Thread(target=self._loop, name="behaviours", daemon=True).start()
+
+    def _on_params(self, params) -> SetParametersResult:
+        """Live tuning, and the console's temporary cliff-guard switch."""
+        for param in params:
+            setattr(self.p, param.name.replace(".", "_"), param.value)
+        return SetParametersResult(successful=True)
 
     # -- caches --------------------------------------------------------------
     def _cache(self, which: str, msg: Range) -> None:

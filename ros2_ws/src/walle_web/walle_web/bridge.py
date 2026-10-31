@@ -33,6 +33,7 @@ from rcl_interfaces.msg import ParameterType, ParameterValue
 from rcl_interfaces.srv import SetParameters
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import BatteryState, CompressedImage, Imu, LaserScan, Range
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
@@ -108,7 +109,10 @@ class Bridge(Node):
         self.front_range: tuple[Range, float] | None = None
         self.scan: LaserScan | None = None
         self.imu_tilt = (0.0, 0.0)
-        self.frame: bytes | None = None
+        # Latest JPEG from each stream. With no camera mode running the
+        # console shows camera_ros's own JPEG (encoded in C++, full rate);
+        # with one running, the vision node's frames with their overlays.
+        self._frames: dict[str, bytes | None] = {"camera": None, "vision": None}
         self.frame_condition = threading.Condition()
 
         self.drive_pub = self.create_publisher(DriveCommand, "/cmd_drive", 10)
@@ -118,6 +122,7 @@ class Bridge(Node):
         self.leds_pub = self.create_publisher(String, "/leds/command", 10)
         self.buzzer_pub = self.create_publisher(String, "/buzzer/command", 10)
         self.ui_state_pub = self.create_publisher(String, "/walle/ui_state", LATCHED)
+        self.gimbal_limit_pub = self.create_publisher(String, "/gimbal/limit", 10)
 
         for name in STATUS_NODES:
             self.create_subscription(String, f"/{name}/status",
@@ -127,7 +132,11 @@ class Bridge(Node):
         self.create_subscription(LaserScan, "/scan", self._on_scan, SENSOR)
         self.create_subscription(Imu, "/imu/data", self._on_imu, SENSOR)
         self.create_subscription(BatteryState, "/battery", self._on_battery, 10)
-        self.create_subscription(CompressedImage, "/vision/image/compressed", self._on_frame, SENSOR)
+        latest = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+        self.create_subscription(CompressedImage, "/vision/image/compressed",
+                                 lambda m: self._on_frame("vision", m), latest)
+        self.create_subscription(CompressedImage, "/camera/image_raw/compressed",
+                                 lambda m: self._on_frame("camera", m), latest)
         self.create_subscription(String, "/ir/key", self._on_ir_key, 10)
         self.create_subscription(String, "/vision/motion", self._on_motion, 10)
 
@@ -225,9 +234,21 @@ class Bridge(Node):
         pitch = math.degrees(math.asin(max(-1.0, min(1.0, 2 * (q.w * q.y - q.z * q.x)))))
         self.imu_tilt = (pitch, roll)
 
-    def _on_frame(self, msg: CompressedImage) -> None:
+    def _stream(self) -> str:
+        camera_mode = self.node_status("vision").get("camera", {}).get("mode", "none")
+        return "camera" if camera_mode == "none" else "vision"
+
+    @property
+    def frame(self) -> bytes | None:
+        """The frame the console should show right now."""
+        return self._frames[self._stream()] or self._frames["camera"]
+
+    def _on_frame(self, source: str, msg: CompressedImage) -> None:
+        if source != self._stream() and self._frames[source] is not None:
+            self._frames[source] = bytes(msg.data)       # keep it fresh, wake no one
+            return
         with self.frame_condition:
-            self.frame = bytes(msg.data)
+            self._frames[source] = bytes(msg.data)
             self.frame_condition.notify_all()
 
     def _on_battery(self, msg: BatteryState) -> None:
@@ -276,6 +297,8 @@ class Bridge(Node):
     def cliff_safe(self) -> bool:
         """Same test as the base node's guard, so a refused press can say
         why instead of silently doing nothing."""
+        if not self.cliff_guard_on():
+            return True                  # switched off from the console
         if self.cliff is None or time.monotonic() - self.cliff[1] > 0.5:
             return False
         msg = self.cliff[0]
@@ -283,6 +306,11 @@ class Bridge(Node):
             return True
         latched = self.node_status("base").get("cliff", {}).get("latched", False)
         return msg.healthy and not (msg.detected or msg.below or latched)
+
+    def cliff_guard_on(self) -> bool:
+        """The base node's cliff.guard. Assume ON unless it says otherwise:
+        a missing status must never read as "guard off"."""
+        return self.node_status("base").get("cliff", {}).get("guard", True) is not False
 
     def cliff_reason(self) -> str:
         """Why forward is refused, in the order the operator should act on.
@@ -426,7 +454,8 @@ class Bridge(Node):
 
         cliff = dict(power.get("cliff") or {"enabled": True, "healthy": False,
                                             "fault": "power node not running"})
-        cliff.update({"latched": base.get("cliff", {}).get("latched", False),
+        cliff.update({"guard": self.cliff_guard_on(),
+                      "latched": base.get("cliff", {}).get("latched", False),
                       "blocks_forward": base.get("cliff", {}).get("blocks_forward", True)})
 
         encoders = dict(base.get("encoders") or self._down("base", blocked={}))
@@ -452,6 +481,7 @@ class Bridge(Node):
             "camera": vision.get("camera") or self._down("vision", mode="none", fps=0),
             "servos": gimbal.get("servos", {}),
             "servo_home": gimbal.get("servo_home", {}),
+            "gimbal_limits": gimbal.get("limits", {}),
             "leds": self.node_status("leds") or self._down("leds", mode="?"),
             "switches": {"state": {}, "blocked": {}},
             "imu": self.node_status("imu") or self._down("imu"),
@@ -761,10 +791,70 @@ def _save_trim(b: Bridge, _argument: str = ""):
     return {"status": "ok", "saved": b.node_status("gimbal").get("servo_home", {})}
 
 
+def _home_here(b: Bridge):
+    """Make wherever the camera points now the home pose, and save it.
+    Faster than 1-degree trims: jog it straight with the arrows, press once."""
+    gimbal = b.node_status("gimbal")
+    servos, homes = gimbal.get("servos"), gimbal.get("servo_home")
+    channels = gimbal.get("channels", {"pan": 2, "tilt": 4})
+    if not servos or not homes:
+        return {"status": "error", "message": "gimbal node not running"}
+    b.gimbal(GimbalCommand.STOP)
+    deltas = {axis: float(servos[axis]) - float(homes[str(channels[axis])])
+              for axis in ("pan", "tilt")}
+    b.gimbal(GimbalCommand.TRIM, pan=deltas["pan"], tilt=deltas["tilt"])
+    time.sleep(0.3)                      # let the trim land before saving it
+    result = b.call_trigger("/gimbal/save_home")
+    if result["status"] != "ok":
+        return result
+    return {"status": "ok", "home": {axis: round(float(servos[axis]), 1) for axis in deltas}}
+
+
 def _reset_trim(b: Bridge):
     result = b.call_trigger("/gimbal/reset_home")
     return result if result["status"] != "ok" else {"status": "ok",
                                                      "home": {"2": 90.0, "4": 90.0}}
+
+
+def _cliff_guard(b: Bridge, argument: str):
+    """cliffGuard on|off: switch the cliff guard for this run only.
+
+    Live parameters, never saved: restarting the robot always brings the
+    guard back. For calibrating a remounted sensor, or driving on a surface
+    the sensor misreads -- NOT for driving near an edge.
+    """
+    word = argument.strip()
+    if word not in ("on", "off"):
+        return {"status": "error", "message": "cliffGuard takes on or off"}
+    enabled = word == "on"
+    error = b.set_params("base", {"cliff.guard": enabled})
+    if error:
+        return {"status": "error", "message": error}
+    behaviour_error = b.set_params("behaviours", {"cliff_check": enabled})
+    if enabled:
+        b.call_trigger("/base/cliff_reset")   # no stale latch from while it was off
+    b.last_event = ("cliff guard ON" if enabled
+                    else "CLIFF GUARD OFF until you switch it back on or restart")
+    b.get_logger().warning(b.last_event)
+    result = {"status": "ok", "guard": enabled}
+    if behaviour_error:
+        result["warning"] = f"behaviours: {behaviour_error}"
+    return result
+
+
+GIMBAL_LIMIT_WORDS = ("left", "right", "up", "down", "unlock", "lock", "reset")
+
+
+def _gimbal_limit(b: Bridge, argument: str):
+    """gimbalLimit <left|right|up|down>: the camera's current angle becomes
+    that travel limit (saved). unlock = full servo travel to find an edge,
+    lock = back to the saved limits, reset = back to the YAML defaults."""
+    word = argument.strip()
+    if word not in GIMBAL_LIMIT_WORDS:
+        return {"status": "error", "message": f"gimbalLimit takes {', '.join(GIMBAL_LIMIT_WORDS)}"}
+    if word in ("left", "right", "up", "down"):
+        b.gimbal(GimbalCommand.STOP)          # set it where it is, not mid-jog
+    b._say(b.gimbal_limit_pub, word)
 
 
 def _lights_solid(b: Bridge, argument: str):
@@ -878,6 +968,7 @@ EXACT = {
     "PWMINIT": lambda b: b.gimbal(GimbalCommand.HOME),
     "PWMD": _reset_trim,
     "trim_save": _save_trim,
+    "home_here": _home_here,
     "trim_reset": _reset_trim,
     "get_info": lambda b: {"status": "ok", "title": "get_info", "data": b.telemetry()},
     "i2c_scan": _scan,
@@ -903,6 +994,8 @@ PREFIX = {
     "SiRight": lambda b, a: _trim(b, a, +1.0),
     "PWMMS": _save_trim,
     "lights_solid": _lights_solid,
+    "gimbalLimit": _gimbal_limit,
+    "cliffGuard": _cliff_guard,
     "brightness": _brightness,
     "CVFLColorSet": _cv_number("line_color"),
     "CVFLL1": _cv_number("line_row_1"),

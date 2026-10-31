@@ -42,6 +42,8 @@ from sensor_msgs.msg import CompressedImage, Image
 from std_msgs.msg import String
 
 from walle_hardware.drivers import gpio
+from rclpy.qos import QoSProfile, ReliabilityPolicy
+
 from walle_hardware.node_util import OK, SENSOR, WARN, StatusPublisher, declare, run
 from walle_interfaces.msg import DriveCommand, GimbalCommand
 
@@ -57,10 +59,12 @@ except ImportError as exc:  # pragma: no cover
     IMPORT_ERROR = str(exc)
 
 FONT = 0  # cv2.FONT_HERSHEY_SIMPLEX
+LATEST = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
 MODES = ("none", "findColor", "watchDog", "findlineCV", "trackObject")
 
 DEFAULTS = {
     "image_topic": "/camera/image_raw",
+    "jpeg_topic": "/camera/image_raw/compressed",
     "jpeg_quality": 70,
     "fps_limit": 24.0,
     "stale_s": 2.0,
@@ -151,7 +155,16 @@ class VisionNode(Node):
         self.drive_pub = self.create_publisher(DriveCommand, "/cmd_drive", 10)
         self.gimbal_pub = self.create_publisher(GimbalCommand, "/gimbal/cmd", 10)
         self.status = StatusPublisher(self, "camera / OpenCV")
-        self.create_subscription(Image, self.p.image_topic, self._on_image, SENSOR)
+        # Raw frames only while something needs them. Decoding 900 KB frames
+        # in Python costs most of a core; with no mode active the console
+        # streams camera_ros's own JPEG (/camera/image_raw/compressed) instead.
+        # Depth 1: always the newest frame, never a queue of stale ones.
+        self.raw_sub = None
+        self._update_subscription()
+        # The camera's JPEG stream, only counted -- this is how the status
+        # knows the camera is alive (and its rate) while no mode is running.
+        self._jpeg_stamps: list[float] = []
+        self.create_subscription(CompressedImage, self.p.jpeg_topic, self._on_jpeg, LATEST)
         self.create_subscription(String, "/vision/command", self._on_command, 10)
         self.create_timer(0.5, self._publish_status)
         self.create_timer(0.5, self._night_tick)
@@ -200,6 +213,28 @@ class VisionNode(Node):
         except ValueError:
             self.get_logger().warning(f"bad vision command: {msg.data}")
 
+    def _update_subscription(self) -> None:
+        needed = self.mode != "none" or self._lamp is not None   # night auto meters luma
+        if needed and self.raw_sub is None:
+            self.raw_sub = self.create_subscription(Image, self.p.image_topic,
+                                                    self._on_image, LATEST)
+        elif not needed and self.raw_sub is not None:
+            self.destroy_subscription(self.raw_sub)
+            self.raw_sub = None
+            self._last_publish = 0.0
+
+    def _on_jpeg(self, _msg: CompressedImage) -> None:
+        now = time.monotonic()
+        self._jpeg_stamps.append(now)
+        if len(self._jpeg_stamps) > 30:
+            self._jpeg_stamps.pop(0)
+
+    def camera_fps(self) -> float:
+        stamps = self._jpeg_stamps
+        if len(stamps) < 2 or time.monotonic() - stamps[-1] > self.p.stale_s:
+            return 0.0
+        return round((len(stamps) - 1) / (stamps[-1] - stamps[0]), 1)
+
     def set_mode(self, mode: str) -> None:
         if mode not in MODES:
             self.get_logger().warning(f"unknown camera mode: {mode}")
@@ -216,6 +251,7 @@ class VisionNode(Node):
             self._tilt_pid.reset()
         if leaving_line or mode == "none":
             self._drive(0.0, 0.0)
+        self._update_subscription()
         if mode == "findlineCV":
             self.gimbal_pub.publish(GimbalCommand(mode=GimbalCommand.MOVE, pan=math.nan,
                                                   tilt=float(self.p.line_tilt_deg)))
@@ -560,12 +596,19 @@ class VisionNode(Node):
 
     # -- status ----------------------------------------------------------------
     def _publish_status(self) -> None:
-        fresh = time.monotonic() - self._last_frame < self.p.stale_s
+        camera_fps = self.camera_fps()
+        processing = self.raw_sub is not None
+        fresh = camera_fps > 0 or (time.monotonic() - self._last_frame < self.p.stale_s)
         error = IMPORT_ERROR or ("" if fresh else f"no frames on {self.p.image_topic}")
         status = {
             "camera": {
                 "available": fresh and not IMPORT_ERROR,
-                "mode": self.mode, "fps": self.fps if fresh else 0.0, "error": error,
+                "mode": self.mode, "error": error,
+                # What the console shows: the processed stream while a mode
+                # runs, the camera's own JPEG stream otherwise.
+                "fps": (self.fps if processing else camera_fps) if fresh else 0.0,
+                "stream": "/vision/image/compressed" if self.mode != "none"
+                else self.p.jpeg_topic,
                 "color_found": self.color_found, "line_center": self._line_center,
                 "threshold": self.line_threshold, "line_row_1": self.line_row_1,
                 "line_row_2": self.line_row_2, "line_color": self.line_color,

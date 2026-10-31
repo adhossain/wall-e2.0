@@ -20,6 +20,8 @@ import math
 import statistics
 import sys
 
+from std_msgs.msg import Float32
+
 from walle_interfaces.msg import CliffState
 from walle_hardware import calibration
 
@@ -29,8 +31,7 @@ SAMPLE_S = 1.0
 
 
 def burst(node, label: str) -> list[float]:
-    samples = [m.voltage for m in node.record("/cliff/state", SAMPLE_S)
-               if math.isfinite(m.voltage)]
+    samples = [m.data for m in node.record("/cliff/raw", SAMPLE_S) if math.isfinite(m.data)]
     if not samples:
         print("  no readings -- is the power node running?")
         return []
@@ -43,14 +44,14 @@ def main() -> None:
     print(__doc__.split("\n\n")[1])
     node = start("cliff_cal")
     node.watch("/cliff/state", CliffState)
-    first = node.wait_for("/cliff/state")
-    if first is None:
+    node.watch("/cliff/raw", Float32)
+    first = node.wait_for("/cliff/state", 2.0) or node.wait_for("/cliff/raw")
+    if node.wait_for("/cliff/raw") is None:
         finish(node)
-        sys.exit("  no /cliff/state -- start the robot stack first")
-    if first.bypassed:
+        sys.exit("  no /cliff/raw -- start the robot stack first")
+    if isinstance(first, CliffState) and first.bypassed:
         print(f"  WARNING: guard bypassed, battery {first.battery_voltage:.2f} V -- "
               "readings on a flat pack are not trustworthy")
-    print(f"  current threshold {first.threshold:.3f} V\n")
 
     floors: list[float] = []
     while True:
@@ -78,10 +79,13 @@ def main() -> None:
     print(f"  suggested threshold {threshold:.3f} V "
           f"({threshold - edge_high:.2f} V above the edge, {floor_low - threshold:.2f} V "
           "below the floor)")
-    print(f"  floors peaked at {max(floors):.3f} V; cliff.max_plausible_v must stay above "
-          "that (and above the reading with the motors running)")
+    # Motor PWM on the shared 5 V rail lifted the floor reading ~0.16 V on
+    # the old mount; 0.35 V of headroom covers that with margin.
+    ceiling = round(min(4.0, max(floors) + 0.35), 2)    # ADS1115 full scale is 4.096 V
+    print(f"  spike ceiling {ceiling:.2f} V (highest floor {max(floors):.3f} V + 0.35). "
+          "Re-check with the wheels turning: if spikes climb, raise it.")
     if ask("\n  Save it? [y/N] ").lower() == "y":
-        path = calibration.update("cliff", {"threshold_v": threshold})
+        path = calibration.update("cliff", {"threshold_v": threshold, "max_plausible_v": ceiling})
         print(f"  saved to {path}\n  restart to use it:  sudo systemctl restart walle")
 
 

@@ -41,6 +41,7 @@ import time
 from collections import deque
 
 from sensor_msgs.msg import BatteryState
+from std_msgs.msg import Float32
 from rclpy.node import Node
 
 from walle_interfaces.msg import CliffState
@@ -93,8 +94,10 @@ class PowerNode(Node):
         self.p = declare(self, DEFAULTS)
         saved = calibration.read().get("cliff", {})
         self.threshold = float(saved.get("threshold_v", self.p.cliff_threshold_v))
+        self.max_plausible = float(saved.get("max_plausible_v", self.p.cliff_max_plausible_v))
         if saved:
-            self.get_logger().info(f"cliff threshold {self.threshold:.3f} V from calibration.json")
+            self.get_logger().info(f"cliff threshold {self.threshold:.3f} V, spike ceiling "
+                                   f"{self.max_plausible:.2f} V from calibration.json")
 
         i2c.configure(self.p.i2c_bus)
         self.adc = make_adc(self.p.adc_type, self.p.address, self.p.adc_vref)
@@ -130,6 +133,9 @@ class PowerNode(Node):
 
         self.battery_pub = self.create_publisher(BatteryState, "/battery", 10)
         self.cliff_pub = self.create_publisher(CliffState, "/cliff/state", SENSOR)
+        # Every conversion, spikes included -- for calibration tools only.
+        # The guard uses /cliff/state, which never carries a discarded spike.
+        self.cliff_raw_pub = self.create_publisher(Float32, "/cliff/raw", SENSOR)
         self.status = StatusPublisher(self, f"ADC at 0x{self.p.address:02X}")
         self.create_timer(1.0 / self.p.status_hz, self._publish_status)
 
@@ -260,7 +266,8 @@ class PowerNode(Node):
         # spike decodes as "something very close", i.e. solid floor, so over
         # an edge the sensor would alternate between genuine low readings and
         # false floor. Anything well above the floor reading is discarded.
-        if voltage > self.p.cliff_max_plausible_v:
+        self.cliff_raw_pub.publish(Float32(data=float(voltage)))
+        if voltage > self.max_plausible:
             self.spikes += 1
             return
         self.cliff_voltage = voltage
@@ -341,7 +348,8 @@ class PowerNode(Node):
                       "fault": "" if self.healthy else self.fault,
                       "voltage": None if math.isnan(self.cliff_voltage)
                       else round(self.cliff_voltage, 3),
-                      "threshold": self.threshold, "spikes": self.spikes},
+                      "threshold": self.threshold, "max_plausible_v": self.max_plausible,
+                      "spikes": self.spikes},
         }
         if not self.adc.available:
             level, message = ERROR, self.fault

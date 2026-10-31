@@ -903,7 +903,7 @@ class BaseNode(Node):
                          "x": round(self.x, 3), "y": round(self.y, 3),
                          "heading_deg": round(math.degrees(self.theta), 1),
                          "distance_m": round(self.travelled, 2)},
-            "cliff": {"latched": self.latched,
+            "cliff": {"latched": self.latched, "guard": bool(self.p.cliff_guard),
                       "blocks_forward": bool(self._cliff_blocks(1.0)),
                       "reason": self._cliff_blocks(1.0)},
             "stalled": self.stalled,

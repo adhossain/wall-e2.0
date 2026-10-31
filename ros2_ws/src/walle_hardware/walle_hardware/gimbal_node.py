@@ -25,6 +25,7 @@ import math
 import time
 
 from sensor_msgs.msg import JointState
+from std_msgs.msg import String
 from std_srvs.srv import Trigger
 from rclpy.node import Node
 
@@ -86,9 +87,10 @@ class GimbalNode(Node):
         for name in AXES:
             channel = getattr(self.p, f"{name}_channel")
             home = float(saved.get(str(channel), getattr(self.p, f"{name}_home_deg")))
+            low, high = self._saved_limits(name)
             self.axes[name] = Axis(name, channel, getattr(self.p, f"{name}_direction"),
-                                   getattr(self.p, f"{name}_min_deg"),
-                                   getattr(self.p, f"{name}_max_deg"), home)
+                                   low, high, home)
+        self.unlocked = False
 
         i2c.configure(self.p.i2c_bus)
         self.pwm = None
@@ -104,11 +106,92 @@ class GimbalNode(Node):
         self.joint_pub = self.create_publisher(JointState, "/joint_states", 10)
         self.status = StatusPublisher(self, "pan/tilt servos")
         self.create_subscription(GimbalCommand, "/gimbal/cmd", self._on_cmd, 10)
+        self.create_subscription(String, "/gimbal/limit", self._on_limit, 10)
         self.create_service(Trigger, "~/save_home", self._srv_save_home)
         self.create_service(Trigger, "~/reset_home", self._srv_reset_home)
         self._previous = time.monotonic()
         self.create_timer(1.0 / self.p.rate_hz, self._tick)
         self.create_timer(1.0 / self.p.status_hz, self._publish_status)
+
+    # -- travel limits ---------------------------------------------------------
+    # Set from the web UI by jogging to an edge and pressing "set left limit"
+    # (etc.), saved to calibration.json -> gimbal_limits and applied at once.
+    # Left/right/up/down are mapped onto min/max through each servo's
+    # direction sign, so nobody has to know which end is which.
+    MIN_SPAN_DEG = 10.0
+
+    def _saved_limits(self, name: str) -> tuple[float, float]:
+        saved = calibration.read().get("gimbal_limits", {}).get(name, {})
+        low = float(saved.get("min", getattr(self.p, f"{name}_min_deg")))
+        high = float(saved.get("max", getattr(self.p, f"{name}_max_deg")))
+        return low, high
+
+    @staticmethod
+    def _toward_max(axis: Axis, side: str) -> bool:
+        """Does jogging toward `side` raise this servo's angle? "left" and
+        "up" are what lookleft/up jog toward: direction -1 times the sign."""
+        first = side in ("left", "up")
+        return (-axis.direction > 0) == first
+
+    def _apply(self, axis: Axis, low: float, high: float) -> None:
+        axis.low, axis.high = low, high
+        axis.home = axis.clamp(axis.home)
+        axis.target = axis.clamp(axis.target)
+
+    def _save_axis(self, name: str, low: float, high: float) -> None:
+        limits = calibration.read().get("gimbal_limits", {})
+        limits[name] = {"min": round(low, 1), "max": round(high, 1)}
+        calibration.update("gimbal_limits", limits)
+
+    def _on_limit(self, msg: String) -> None:
+        word = msg.data.strip()
+        if word in ("left", "right", "up", "down"):
+            axis = self.axes["pan" if word in ("left", "right") else "tilt"]
+            # The other end stays where it was saved -- not at the unlocked
+            # full-travel edge while the range is unlocked.
+            low, high = self._saved_limits(axis.name) if self.unlocked else (axis.low, axis.high)
+            if self._toward_max(axis, word):
+                high = axis.angle
+            else:
+                low = axis.angle
+            if high - low < self.MIN_SPAN_DEG:
+                self.get_logger().warning(
+                    f"{word} limit at {axis.angle:.0f} deg leaves only {high - low:.0f} deg "
+                    f"of {axis.name} travel -- not set")
+                return
+            if not self.unlocked:          # unlocked: takes effect on "lock"
+                self._apply(axis, low, high)
+            self._save_axis(axis.name, low, high)
+            self.get_logger().info(f"{axis.name} {word} limit set at {axis.angle:.1f} deg")
+        elif word == "unlock":
+            # Full servo travel, NOT saved, so an edge beyond the current
+            # limits can be reached. Watch it: the gimbal can hit the body.
+            self.unlocked = True
+            for axis in self.axes.values():
+                axis.low, axis.high = 0.0, float(self.p.servo_range_deg)
+        elif word == "lock":
+            self.unlocked = False
+            for axis in self.axes.values():
+                self._apply(axis, *self._saved_limits(axis.name))
+        elif word == "reset":
+            self.unlocked = False
+            data = calibration.read()
+            data.pop("gimbal_limits", None)
+            calibration.save(data)
+            for axis in self.axes.values():
+                self._apply(axis, *self._saved_limits(axis.name))
+        else:
+            self.get_logger().warning(f"unknown limit command: {word}")
+
+    def limits(self) -> dict:
+        """Saved limits by side, as the UI shows them (also while unlocked)."""
+        def sides(axis, first, second):
+            low, high = self._saved_limits(axis.name) if self.unlocked else (axis.low, axis.high)
+            a, b = (high, low) if self._toward_max(axis, first) else (low, high)
+            return {first: round(a, 1), second: round(b, 1)}
+        return {"pan": sides(self.axes["pan"], "left", "right"),
+                "tilt": sides(self.axes["tilt"], "up", "down"),
+                "unlocked": self.unlocked}
 
     def _write(self, axis: Axis, angle: float) -> None:
         if self.pwm is None:
@@ -215,6 +298,7 @@ class GimbalNode(Node):
             "servos": {a.name: round(a.angle, 1) for a in self.axes.values()},
             "servo_home": {str(a.channel): round(a.home, 1) for a in self.axes.values()},
             "channels": {a.name: a.channel for a in self.axes.values()},
+            "limits": self.limits(),
         }
         self.status.publish(status, OK if self.pwm else ERROR, self.error or "ok")
 
