@@ -73,6 +73,14 @@ DEFAULTS = {
     "cliff.noise_limit_fraction": 0.10,
     "cliff.min_battery_v": 7.00,
     "cliff.restore_battery_v": 7.20,
+    # -- pack current (ACS712 in the BMS P+ lead, through a divider, on A3)
+    # zero_v, volts_per_amp and charge_sign come from calibration.json ->
+    # current, measured with walle_tools current_cal. Until then the raw
+    # voltage is reported and charging is "unknown".
+    "current.enabled": True,
+    "current.channel": 3,
+    "current.poll_s": 0.25,
+    "current.charge_threshold_a": 0.15,
     "status_hz": 2.0,
 }
 
@@ -110,6 +118,15 @@ class PowerNode(Node):
         self._below = 0
         self._above = 0
         self._window: deque[float] = deque(maxlen=20)
+        # pack current
+        cal = calibration.read().get("current", {})
+        self.current_zero_v = cal.get("zero_v")
+        self.current_volts_per_amp = cal.get("volts_per_amp")
+        self.current_sign = float(cal.get("charge_sign", 1.0))
+        self.current_samples: deque[float] = deque(maxlen=8)
+        self.current_pin_v = math.nan
+        self.current_a = math.nan          # positive = into the pack (charging)
+        self.charging: bool | None = None  # None until calibrated
 
         self.battery_pub = self.create_publisher(BatteryState, "/battery", 10)
         self.cliff_pub = self.create_publisher(CliffState, "/cliff/state", SENSOR)
@@ -128,6 +145,7 @@ class PowerNode(Node):
     # -- the one thread that talks to the chip --------------------------------
     def _loop(self) -> None:
         next_battery = 0.0
+        next_current = 0.0
         misses = 0
         while self._running:
             now = time.monotonic()
@@ -137,6 +155,9 @@ class PowerNode(Node):
                 # within a second rather than ten.
                 filling = len(self.samples) < self.samples.maxlen
                 next_battery = now + (0.3 if filling else self.p.battery_poll_s)
+            if self.p.current_enabled and now >= next_current:
+                self._read_current()
+                next_current = now + self.p.current_poll_s
             if not self.p.cliff_enabled:
                 time.sleep(0.05)
                 continue
@@ -151,6 +172,26 @@ class PowerNode(Node):
                 continue
             misses = 0
             self._cliff_sample(voltage)
+
+    def _read_current(self) -> None:
+        """ACS712 output on A3, median of the last few samples: motor PWM
+        on the shared rail makes single readings jumpy."""
+        pin = self.adc.read_voltage(self.p.current_channel)
+        if pin is None:
+            return
+        self.current_samples.append(pin)
+        self.current_pin_v = statistics.median(self.current_samples)
+        if not self.current_volts_per_amp or self.current_zero_v is None:
+            return
+        self.current_a = ((self.current_pin_v - float(self.current_zero_v))
+                          / float(self.current_volts_per_amp) * self.current_sign)
+        # Hysteresis: charging on above the threshold, off below half of it,
+        # so a charger trickling at the edge does not flicker the indicator.
+        threshold = self.p.current_charge_threshold_a
+        if self.charging:
+            self.charging = self.current_a > threshold / 2.0
+        else:
+            self.charging = self.current_a > threshold
 
     def _read_battery(self) -> None:
         pin = self.adc.read_voltage(self.p.battery_channel)
@@ -181,7 +222,10 @@ class PowerNode(Node):
         msg.percentage = self.percent / 100.0
         msg.present = self.present
         msg.power_supply_technology = BatteryState.POWER_SUPPLY_TECHNOLOGY_LION
-        msg.power_supply_status = BatteryState.POWER_SUPPLY_STATUS_DISCHARGING
+        msg.power_supply_status = {
+            True: BatteryState.POWER_SUPPLY_STATUS_CHARGING,
+            False: BatteryState.POWER_SUPPLY_STATUS_DISCHARGING,
+            None: BatteryState.POWER_SUPPLY_STATUS_UNKNOWN}[self.charging]
         if not self.present:
             msg.power_supply_health = BatteryState.POWER_SUPPLY_HEALTH_UNKNOWN
         elif self.low:
@@ -191,7 +235,7 @@ class PowerNode(Node):
         msg.design_capacity = math.nan
         msg.capacity = math.nan
         msg.charge = math.nan
-        msg.current = math.nan
+        msg.current = float(self.current_a)
         msg.temperature = math.nan
         self.battery_pub.publish(msg)
 
@@ -282,7 +326,13 @@ class PowerNode(Node):
         status = {
             "battery": {"available": self.adc.available, "present": self.present,
                         "voltage": round(self.voltage, 2) if self.present else 0.0,
-                        "percent": self.percent if self.present else 0, "low": self.low},
+                        "percent": self.percent if self.present else 0, "low": self.low,
+                        "charging": self.charging,
+                        "current_a": None if math.isnan(self.current_a)
+                        else round(self.current_a, 2),
+                        "current_pin_v": None if math.isnan(self.current_pin_v)
+                        else round(self.current_pin_v, 4),
+                        "current_calibrated": self.charging is not None},
             "cliff": {"enabled": self.p.cliff_enabled, "bypassed": self.bypassed,
                       "battery_v": round(self.voltage, 2) if self.voltage else None,
                       "min_battery_v": self.p.cliff_min_battery_v,

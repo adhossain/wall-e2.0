@@ -22,6 +22,7 @@ setup(
             "cliff_cal = walle_tools.cliff_cal:main",
             "imu_level = walle_tools.imu_level:main",
             "sensor_watch = walle_tools.sensor_watch:main",
+            "current_cal = walle_tools.current_cal:main",
         ],
     },
 )

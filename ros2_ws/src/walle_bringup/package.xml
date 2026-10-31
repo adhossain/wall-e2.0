@@ -14,7 +14,6 @@
   <exec_depend>walle_hardware</exec_depend>
   <exec_depend>walle_behaviors</exec_depend>
   <exec_depend>walle_web</exec_depend>
-  <exec_depend>camera_ros</exec_depend>
 
   <export>
     <build_type>ament_cmake</build_type>

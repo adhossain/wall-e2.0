@@ -86,6 +86,8 @@ h1,h2{margin:0;font-weight:600}
 .cell.alarm .v{color:var(--alarm)}
 .gauge{height:3px;background:#2c3126;margin-top:6px;border-radius:2px;overflow:hidden}
 .gauge span{display:block;height:100%;width:0;background:var(--phosphor);transition:width .4s ease}
+.chg{margin-left:6px;padding:0 4px;border:1px solid var(--rule);border-radius:2px;letter-spacing:.1em;color:var(--muted)}
+.chg.on{color:var(--phosphor);border-color:var(--phosphor-dim)}
 .cell.warn .gauge span{background:var(--amber)}
 .cell.alarm .gauge span{background:var(--alarm)}
 
@@ -242,7 +244,7 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
     </div>
 
     <div class="readout" id="readout">
-      <div class="cell" id="cBat"><div class="k">Battery</div><div class="v">—<small>V</small></div>
+      <div class="cell" id="cBat"><div class="k">Battery <span class="chg" id="chg" hidden></span></div><div class="v">—<small>V</small></div>
         <div class="gauge"><span></span></div></div>
       <div class="cell" id="cDist"><div class="k">Range</div><div class="v">—<small>cm</small></div></div>
       <div class="cell" id="cSpeed"><div class="k">Speed</div><div class="v">—<small>%</small></div></div>
@@ -1165,6 +1167,13 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
       const level = battery.percent <= 15 ? "alarm" : (battery.percent <= 35 ? "warn" : null);
       setCell("cBat", (battery.voltage ?? 0).toFixed(2), "V", level);
       $("cBat").querySelector(".gauge span").style.width = (battery.percent || 0) + "%";
+      // Charging badge from the ACS712 on A3. Hidden until it is calibrated:
+      // a guess here would be worse than no indicator.
+      const chg = $("chg");
+      chg.hidden = battery.charging == null;
+      chg.classList.toggle("on", battery.charging === true);
+      chg.textContent = battery.charging ? "⚡ charging" : "on battery";
+      chg.title = battery.current_a == null ? "" : `${battery.current_a} A (+ = into the pack)`;
 
       setCell("cDist", data.distance == null ? "—" : Math.round(data.distance), "cm",
               data.distance != null && data.distance < 15 ? "warn" : null);

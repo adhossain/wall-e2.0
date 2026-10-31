@@ -7,13 +7,20 @@
 # route internet traffic down a USB cable to a Pi Zero. optional: true so
 # boot does not wait for the Zero.
 #
-# Install: sudo cp 60-usb-link.yaml /etc/netplan/ && sudo chmod 600 \
-#          /etc/netplan/60-usb-link.yaml && sudo netplan apply
+# Matched by DRIVER, not by name: Ubuntu's 73-usb-net-by-mac.link names
+# USB network devices enx<MAC>, so a profile for "usb0" would never match.
+# cdc_ether is the Zero's ECM gadget, rndis_host its RNDIS one.
+#
+# Install: sudo install -m 600 60-usb-link.yaml /etc/netplan/ && \
+#          sudo netplan generate && sudo networkctl reload
 network:
   version: 2
   renderer: networkd
   ethernets:
-    usb0:
+    usb-link:
+      match:
+        driver: ["cdc_ether", "rndis_host"]
+      set-name: usb0
       dhcp4: false
       dhcp6: false
       optional: true

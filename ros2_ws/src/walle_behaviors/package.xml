@@ -20,7 +20,6 @@
   <depend>walle_hardware</depend>
   <exec_depend>python3-numpy</exec_depend>
   <exec_depend>python3-opencv</exec_depend>
-  <exec_depend>camera_ros</exec_depend>
 
   <test_depend>python3-pytest</test_depend>
 

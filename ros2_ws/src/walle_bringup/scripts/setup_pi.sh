@@ -23,12 +23,15 @@ BOOT_CONFIG=/boot/firmware/config.txt
 REBOOT=0
 
 step "Installing packages"
+# NOT ros-jazzy-camera-ros: it pulls in ros-jazzy-libcamera (upstream), which
+# shadows the Raspberry Pi libcamera fork in /usr/local and breaks the
+# source-built camera_ros behind wall-e-camera.service (same soname, other ABI).
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends \
     python3-smbus2 python3-lgpio python3-spidev python3-serial python3-pil \
     python3-numpy python3-opencv python3-flask python3-psutil python3-websockets \
     python3-yaml i2c-tools openssl \
-    ros-jazzy-rplidar-ros ros-jazzy-laser-filters ros-jazzy-camera-ros \
+    ros-jazzy-rplidar-ros ros-jazzy-laser-filters \
     ros-jazzy-cv-bridge ros-jazzy-rosbag2-storage-mcap python3-colcon-common-extensions
 ok "packages installed"
 
