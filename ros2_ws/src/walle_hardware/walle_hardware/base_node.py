@@ -41,10 +41,10 @@ from nav_msgs.msg import Odometry
 from rcl_interfaces.msg import SetParametersResult
 from rclpy.node import Node
 from rclpy.parameter import Parameter
-from rclpy.time import Time
 from sensor_msgs.msg import Imu, JointState, LaserScan, Range
+from std_msgs.msg import String
 from std_srvs.srv import Trigger
-from tf2_ros import Buffer, TransformBroadcaster, TransformListener
+from tf2_ros import TransformBroadcaster
 
 from walle_interfaces.msg import CliffState, DriveCommand
 
@@ -52,7 +52,8 @@ from . import calibration, guards, scan_geometry
 from . import steering as geo
 from .drivers import i2c, pca9685
 from .drivers.quadrature import Encoders
-from .node_util import ERROR, OK, SENSOR, WARN, StatusPublisher, declare, dumps, run
+from .node_util import (ERROR, OK, POWER_REQUEST, SENSOR, WARN, StatusPublisher, declare,
+                        dumps, run, watch_power_mode, watch_static_yaw)
 
 DEFAULTS = {
     "i2c_bus": 1,
@@ -91,6 +92,7 @@ DEFAULTS = {
     "wheel_radius_m": 0.0341,
     "odom.gyro_deadband_dps": 0.3,
     "odom.publish_tf": True,
+    "odom.publish_hz": 20.0,
     "odom.frame_id": "odom",
     "base_frame_id": "base_link",
     "imu_stale_s": 0.2,
@@ -113,6 +115,10 @@ DEFAULTS = {
     "collision.block_on_fault": False,
     "collision.rear_sonar": True,
     "collision.range_stale_s": 1.0,
+    # How far each sonar's face sits behind its end's outermost point. The
+    # sonar measures from its own face; this keeps min_cm true at the bumper.
+    "collision.front_sonar_setback_cm": 0.0,
+    "collision.rear_sonar_setback_cm": 0.0,
     "lidar_guard.enabled": True,
     "lidar_guard.half_width_deg": 25.0,
     "lidar_guard.front_overhang_m": 0.14,
@@ -164,10 +170,6 @@ def _scale(speed: float, deadband: float) -> float:
         return 0.0
     scaled = deadband + (100.0 - deadband) * (magnitude / 100.0)
     return scaled / 100.0 if speed >= 0 else -scaled / 100.0
-
-
-def _yaw(q) -> float:
-    return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
 
 
 class BaseNode(Node):
@@ -231,6 +233,7 @@ class BaseNode(Node):
         self.heading_source = "none"
         self._last_counts = self.encoders.counts() if self.encoders else (0, 0)
         self._last_odom = time.monotonic()
+        self._last_odom_pub = 0.0
         self._history: deque = deque(maxlen=64)       # (t, left_m, right_m)
 
         # -- stall detection -------------------------------------------------
@@ -247,8 +250,7 @@ class BaseNode(Node):
 
         # -- ROS plumbing ----------------------------------------------------
         self.add_on_set_parameters_callback(self._on_params)
-        self.tf_buffer = Buffer()
-        self.tf_listener = TransformListener(self.tf_buffer, self)
+        watch_static_yaw(self, self.p.base_frame_id, self._on_static_yaw)
         self.tf_broadcaster = TransformBroadcaster(self)
         self.odom_pub = self.create_publisher(Odometry, "/odom", 10)
         self.joint_pub = self.create_publisher(JointState, "/joint_states", 10)
@@ -267,8 +269,11 @@ class BaseNode(Node):
         self.create_service(Trigger, "~/coast", self._srv_coast)
         self.create_service(Trigger, "~/steering_save", self._srv_steering_save)
         self.create_service(Trigger, "~/steering_revert", self._srv_steering_revert)
+        self.sleeping = False
+        self.wake_pub = self.create_publisher(String, POWER_REQUEST, 10)
+        watch_power_mode(self, self._on_power)
 
-        self.create_timer(1.0 / self.p.control_hz, self._tick)
+        self.control_timer = self.create_timer(1.0 / self.p.control_hz, self._tick)
         self.create_timer(1.0 / self.p.status_hz, self._publish_status)
 
         self._write_steering(0.0)
@@ -385,7 +390,34 @@ class BaseNode(Node):
         self.cmd_steer_fraction = None     # angle given directly
         self._accept("cmd_vel")
 
+    def _on_power(self, sleeping: bool) -> None:
+        """Asleep: brake, let the steering servo go limp (a held servo draws
+        current for nothing), and skip the control loop. Awake: centre."""
+        self.sleeping = sleeping
+        self.cmd_speed = self.cmd_angle = 0.0
+        self.cmd_steer_fraction = 0.0
+        self.cmd_time = None
+        self._output(0.0, 0.0)
+        if sleeping:
+            # Cancel, not just return early: every rclpy wake-up rebuilds the
+            # wait set, which at 50 Hz and 600 MHz is real CPU.
+            self.control_timer.cancel()
+            if self.pwm is not None and self.p.steering_channel >= 0:
+                self.pwm.release(self.p.steering_channel)
+        else:
+            self._last_odom = time.monotonic()
+            self._last_counts = self.encoders.counts() if self.encoders else (0, 0)
+            self.control_timer.reset()
+            self._write_steering(0.0)
+        self.get_logger().info("asleep: motors braked, steering released" if sleeping
+                               else "awake")
+
     def _accept(self, source: str) -> None:
+        if self.sleeping:
+            # Ask for a wake and drop this command: the sensors are paused,
+            # and the guards would refuse it anyway until they are back.
+            self.wake_pub.publish(String(data=f"wake {source}"))
+            return
         self.cmd_source = source
         self.cmd_time = time.monotonic()
         self.timed_out = False
@@ -397,7 +429,8 @@ class BaseNode(Node):
         self._update_latch(msg)
         # Re-check straight away: this arrives every ~12 ms, and the reflex
         # should not wait for the next control tick.
-        if self.cmd_speed > 0 or self.output[0] > 0 or self.output[1] > 0:
+        if not self.sleeping and (self.cmd_speed > 0 or self.output[0] > 0
+                                  or self.output[1] > 0):
             self.drive()
 
     def _on_range(self, which: str, msg: Range) -> None:
@@ -525,15 +558,12 @@ class BaseNode(Node):
         return guards.stopping_cm(speed, self.p.collision_top_speed_cms,
                                   self.p.collision_brake_cm, self.p.collision_sensor_latency_s)
 
+    def _on_static_yaw(self, frame: str, yaw: float) -> None:
+        if frame == self.p.lidar_guard_laser_frame:
+            self.laser_yaw = yaw
+
     def _laser_yaw(self) -> float:
-        if self.laser_yaw is None:
-            try:
-                t = self.tf_buffer.lookup_transform(self.p.base_frame_id,
-                                                    self.p.lidar_guard_laser_frame, Time())
-                self.laser_yaw = _yaw(t.transform.rotation)
-            except Exception:
-                return 0.0                 # until robot_state_publisher is up
-        return self.laser_yaw
+        return self.laser_yaw or 0.0       # 0 until robot_state_publisher is up
 
     def _lidar_clearance_cm(self, speed: float) -> float | None:
         """Nearest lidar return in the path, as bumper clearance in cm.
@@ -590,8 +620,10 @@ class BaseNode(Node):
             # point of having two. Only stop when the lidar is not looking.
             if lidar_cm is None:
                 return f"{which} sonar unusable ({sonar}) and no lidar"
-        elif isinstance(sonar, float) and sonar <= limit:
-            return f"{which} obstacle at {sonar:.0f} cm (limit {limit:.0f})"
+        elif isinstance(sonar, float):
+            setback = getattr(self.p, f"collision_{which}_sonar_setback_cm")
+            if sonar <= limit + setback:
+                return f"{which} obstacle at {sonar:.0f} cm (limit {limit + setback:.0f})"
         if lidar_cm is not None and lidar_cm <= limit:
             return f"{which} obstacle at {lidar_cm:.0f} cm by lidar (limit {limit:.0f})"
         return ""
@@ -755,6 +787,8 @@ class BaseNode(Node):
     # Periodic work
     # ======================================================================
     def _tick(self) -> None:
+        if self.sleeping:
+            return
         now = time.monotonic()
         dt = min(0.2, now - self._last_odom)
         self._last_odom = now
@@ -831,6 +865,12 @@ class BaseNode(Node):
         self.theta = (self.theta + rate * dt + math.pi) % (2 * math.pi) - math.pi
         self.travelled += abs(step)
 
+        # Integrate every control tick, publish at odom.publish_hz: every
+        # message costs each Python subscriber real CPU, and 20 Hz is plenty
+        # for anything downstream (slam_toolbox, rviz, nav2).
+        if now - self._last_odom_pub < 1.0 / self.p.odom_publish_hz:
+            return
+        self._last_odom_pub = now
         stamp = self.get_clock().now().to_msg()
         qz, qw = math.sin(self.theta / 2.0), math.cos(self.theta / 2.0)
         odom = Odometry()
@@ -907,6 +947,7 @@ class BaseNode(Node):
                       "blocks_forward": bool(self._cliff_blocks(1.0)),
                       "reason": self._cliff_blocks(1.0)},
             "stalled": self.stalled,
+            "sleeping": self.sleeping,
             "drive_loop": {"enabled": self.p.heading_hold_enabled,
                            "correction": round(self.hold_correction, 2),
                            "yaw_rate": round(self.hold_yaw, 2)},

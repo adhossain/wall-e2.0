@@ -17,7 +17,7 @@ from std_msgs.msg import String
 from rclpy.node import Node
 
 from .drivers.ws2812 import Strip
-from .node_util import OK, WARN, StatusPublisher, declare, run
+from .node_util import OK, WARN, StatusPublisher, declare, run, watch_power_mode
 
 DEFAULTS = {
     "count": 16,
@@ -61,7 +61,19 @@ class LedsNode(Node):
         self.create_subscription(String, "/leds/command", self._on_command, 10)
         self.create_timer(1.0 / self.p.status_hz, self._publish_status)
         threading.Thread(target=self._animate, name="leds", daemon=True).start()
+        self.last_command = self.p.startup_mode
         self.apply(self.p.startup_mode)
+        self.sleeping = False
+        watch_power_mode(self, self._on_power)
+
+    def _on_power(self, sleeping: bool) -> None:
+        self.sleeping = sleeping
+        if sleeping:
+            remembered = self.last_command
+            self.apply("off")
+            self.last_command = remembered
+        else:
+            self.apply(self.last_command)
 
     # -- pixels --------------------------------------------------------------
     def _show(self) -> None:
@@ -91,6 +103,10 @@ class LedsNode(Node):
         if not parts:
             return "empty command"
         word, args = parts[0], parts[1:]
+        if word not in ("brightness", "flash"):
+            self.last_command = text          # what to come back to after sleep
+        if getattr(self, "sleeping", False) and word != "off":
+            return ""                         # asleep: remember it, light nothing
         try:
             numbers = [int(float(a)) for a in args]
         except ValueError:

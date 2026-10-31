@@ -39,7 +39,7 @@ from sensor_msgs.msg import Range
 from rclpy.node import Node
 
 from .drivers.hcsr04 import Ultrasonic
-from .node_util import ERROR, OK, SENSOR, WARN, StatusPublisher, declare, run
+from .node_util import ERROR, OK, SENSOR, WARN, StatusPublisher, declare, run, watch_power_mode
 
 DEFAULTS = {
     "front.trigger": 23,
@@ -150,7 +150,17 @@ class SonarNode(Node):
         self.status = StatusPublisher(self, "HC-SR04 front/rear")
         self.create_timer(1.0 / self.p.status_hz, self._publish_status)
         self._running = True
+        self.sleeping = False
+        watch_power_mode(self, self._on_power)
         threading.Thread(target=self._loop, name="ranger", daemon=True).start()
+
+    def _on_power(self, sleeping: bool) -> None:
+        """Asleep: no pings. Awake: start from fresh readings, not a median
+        that includes minutes-old ones."""
+        if not sleeping:
+            for channel in self.channels:
+                channel._recent.clear()
+        self.sleeping = sleeping
 
     def _publish(self, channel: Channel, value: float) -> None:
         msg = Range()
@@ -166,6 +176,9 @@ class SonarNode(Node):
     def _loop(self) -> None:
         live = [c for c in self.channels if c.sensor.available]
         while self._running:
+            if self.sleeping:
+                time.sleep(0.2)
+                continue
             if not live:
                 # Keep saying "cannot see" so the guard's view never goes stale
                 # into something that looks like a sensor merely restarting.

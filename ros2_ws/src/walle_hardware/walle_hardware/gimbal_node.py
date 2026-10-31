@@ -33,7 +33,7 @@ from walle_interfaces.msg import GimbalCommand
 
 from . import calibration
 from .drivers import i2c, pca9685
-from .node_util import ERROR, OK, StatusPublisher, declare, run
+from .node_util import ERROR, OK, StatusPublisher, declare, run, watch_power_mode
 
 DEFAULTS = {
     "i2c_bus": 1,
@@ -110,8 +110,20 @@ class GimbalNode(Node):
         self.create_service(Trigger, "~/save_home", self._srv_save_home)
         self.create_service(Trigger, "~/reset_home", self._srv_reset_home)
         self._previous = time.monotonic()
-        self.create_timer(1.0 / self.p.rate_hz, self._tick)
+        self._last_joint_angles = None
+        self._last_joint_pub = 0.0
+        self.tick_timer = self.create_timer(1.0 / self.p.rate_hz, self._tick)
+        # Asleep the servos keep holding the camera -- the video feed stays
+        # on -- but the 50 Hz loop and its joint_states stop.
+        watch_power_mode(self, self._on_power)
         self.create_timer(1.0 / self.p.status_hz, self._publish_status)
+
+    def _on_power(self, sleeping: bool) -> None:
+        if sleeping:
+            self.tick_timer.cancel()
+        else:
+            self._previous = time.monotonic()      # no giant dt on the first step
+            self.tick_timer.reset()
 
     # -- travel limits ---------------------------------------------------------
     # Set from the web UI by jogging to an edge and pressing "set left limit"
@@ -263,6 +275,12 @@ class GimbalNode(Node):
                 axis.angle = new
                 self._write(axis, new)
 
+        # Only when the camera moved, plus a 1 Hz keep-alive: a still gimbal
+        # publishing at 50 Hz cost every /joint_states subscriber CPU.
+        angles = tuple(round(a.angle, 1) for a in self.axes.values())
+        if angles == self._last_joint_angles and now - self._last_joint_pub < 1.0:
+            return
+        self._last_joint_angles, self._last_joint_pub = angles, now
         joints = JointState()
         joints.header.stamp = self.get_clock().now().to_msg()
         joints.name = ["pan_joint", "tilt_joint"]

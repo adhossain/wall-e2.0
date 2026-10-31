@@ -114,6 +114,33 @@ Not ported, because the drivetrain did not move and the doc says carry the
 numbers over: `encoder_cal.py`, `speed_cal.py`, `drift_cal.py`,
 `gyro_cal.py`, `motor_diag.py`. They live in `oldfirmware/` if needed.
 
+## Sleep mode (saving power when idle)
+
+After `power.idle_timeout_s` (default 5 min) with no commands, no autonomy,
+no manual driving and no map recording -- or from the **Sleep** button in
+the console header -- the web bridge publishes `sleep` on
+`/walle/power_mode` and every node pauses what it does not need:
+
+| Stays on | Paused |
+|---|---|
+| Wi-Fi, web console, `:8888` protocol | camera (~1 fps, nothing relayed) and lidar (motor stopped) |
+| IR receiver (interrupt-driven, costs nothing) | sonars, cliff sampling, IMU |
+| battery (every 10 s), pack current (every 2 s) | LEDs, OLED |
+| camera gimbal holds its pose | steering servo (goes limp), control loop |
+
+The CPU governor drops to `powersave` (600 MHz). Any command from the
+console, the IR remote, the `:8888` client or `/cmd_vel` wakes everything;
+drive commands are refused for the second or two until the sensors are
+fresh again. Measured: awake ~70% CPU at 1.5 GHz, asleep ~40% at 600 MHz --
+under a quarter of the CPU work -- with the lidar motor stopped and the
+camera paused. camera_ros has no off switch, so "paused" is its slowest
+frame rate (~1 fps); `power.pause_camera: false` keeps live video at
+`sleep_camera_fps` instead.
+
+The governor switch needs `/etc/tmpfiles.d/walle-cpufreq.conf`
+(installed by `setup_pi.sh`); without it sleep still works and the console
+says the governor was left alone.
+
 ## Calibration: redo everything positional
 
 In this order, with the stack running:

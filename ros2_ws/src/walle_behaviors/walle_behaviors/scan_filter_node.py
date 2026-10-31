@@ -23,12 +23,11 @@ from __future__ import annotations
 import math
 
 from rclpy.node import Node
-from rclpy.time import Time
 from sensor_msgs.msg import LaserScan
-from tf2_ros import Buffer, TransformListener
 
 from walle_hardware import calibration
-from walle_hardware.node_util import OK, SENSOR, WARN, StatusPublisher, declare, run
+from walle_hardware.node_util import (OK, SENSOR, WARN, StatusPublisher, declare, run,
+                                     watch_static_yaw)
 from walle_hardware.scan_geometry import SelfMask, wrap180
 
 DEFAULTS = {
@@ -36,10 +35,6 @@ DEFAULTS = {
     "base_frame_id": "base_link",
     "status_hz": 0.5,
 }
-
-
-def _yaw(q) -> float:
-    return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
 
 
 class ScanFilterNode(Node):
@@ -56,9 +51,9 @@ class ScanFilterNode(Node):
             self.get_logger().warning(
                 f"no measured lidar self mask -- masking {self.p.self_radius_m:.2f} m all "
                 "round, which blinds nearby sectors. Run: ros2 run walle_tools lidar_mask")
-        self.tf_buffer = Buffer()
-        self.tf_listener = TransformListener(self.tf_buffer, self)
         self.laser_yaw = {}
+        watch_static_yaw(self, self.p.base_frame_id,
+                         lambda frame, yaw: self.laser_yaw.__setitem__(frame, yaw))
         self.masked = 0
         self.pub = self.create_publisher(LaserScan, "/scan_filtered", SENSOR)
         self.status = StatusPublisher(self, "lidar self mask")
@@ -66,13 +61,7 @@ class ScanFilterNode(Node):
         self.create_timer(1.0 / self.p.status_hz, self._publish_status)
 
     def _yaw_for(self, frame: str) -> float | None:
-        if frame not in self.laser_yaw:
-            try:
-                t = self.tf_buffer.lookup_transform(self.p.base_frame_id, frame, Time())
-            except Exception:
-                return None
-            self.laser_yaw[frame] = _yaw(t.transform.rotation)
-        return self.laser_yaw[frame]
+        return self.laser_yaw.get(frame)
 
     def _on_scan(self, msg: LaserScan) -> None:
         yaw = self._yaw_for(msg.header.frame_id)

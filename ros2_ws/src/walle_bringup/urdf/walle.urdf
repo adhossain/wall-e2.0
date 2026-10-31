@@ -57,8 +57,9 @@
     <axis xyz="0 1 0"/>
   </joint>
 
-  <!-- RPLIDAR C1. OLD: 0.10 m ahead of the rear axle, centred, scan plane
-       0.16 m up, forward offset 0. REDO all four. -->
+  <!-- RPLIDAR C1. Measured 2026-10-31 after the remount: 0.115 m ahead of
+       the rear axle (4.5 cm behind the front axle), centred, scan plane
+       0.205 m up. Yaw = forward offset (T-004): checked with the wall test. -->
   <link name="laser">
     <visual>
       <geometry><cylinder radius="0.028" length="0.04"/></geometry>
@@ -68,7 +69,7 @@
   <joint name="laser_joint" type="fixed">
     <parent link="base_link"/>
     <child link="laser"/>
-    <origin xyz="0.10 0 0.16" rpy="0 0 0"/>
+    <origin xyz="0.115 0 0.205" rpy="0 0 0"/>
   </joint>
 
   <!-- MPU6050. Its mounting rotation is applied in the imu node
@@ -80,19 +81,21 @@
     <origin xyz="0.08 0 0.08"/>
   </joint>
 
-  <!-- HC-SR04s. OLD heights: front 0.13 m, rear 0.12 m, both level.
-       Fore/aft positions UNMEASURED. -->
+  <!-- HC-SR04s, measured 2026-10-31 after the remount: front face 0.20 m
+       ahead of the rear axle, 4 cm up, level; rear face 1 cm behind the rear
+       axle, 3 cm up, tilted very slightly toward the ground. Both centred.
+       This low, the 15 deg beam can reach the floor (~7-8x the height). -->
   <link name="front_sonar"/>
   <joint name="front_sonar_joint" type="fixed">
     <parent link="base_link"/>
     <child link="front_sonar"/>
-    <origin xyz="0.22 0 0.13"/>
+    <origin xyz="0.20 0 0.04"/>
   </joint>
   <link name="rear_sonar"/>
   <joint name="rear_sonar_joint" type="fixed">
     <parent link="base_link"/>
     <child link="rear_sonar"/>
-    <origin xyz="-0.05 0 0.12" rpy="0 0 3.14159"/>
+    <origin xyz="-0.01 0 0.03" rpy="0 0 3.14159"/>
   </joint>
 
   <!-- Camera on the pan/tilt gimbal. Mast position UNMEASURED. -->

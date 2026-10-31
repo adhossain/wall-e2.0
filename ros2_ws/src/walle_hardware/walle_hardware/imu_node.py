@@ -36,7 +36,7 @@ from rclpy.node import Node
 from . import calibration
 from .drivers import i2c
 from .drivers.mpu6050 import MPU6050
-from .node_util import ERROR, OK, SENSOR, StatusPublisher, declare, run
+from .node_util import ERROR, OK, SENSOR, StatusPublisher, declare, run, watch_power_mode
 
 G = 9.80665
 
@@ -97,10 +97,18 @@ class ImuNode(Node):
         self.create_service(Trigger, "~/calibrate", self._srv_calibrate)
         if self.sensor.available:
             self.calibrate()
-            self.create_timer(1.0 / self.p.rate_hz, self._tick)
+            self.timer = self.create_timer(1.0 / self.p.rate_hz, self._tick)
+            watch_power_mode(self, self._on_power)
         else:
             self.get_logger().warning(f"IMU unavailable: {self.sensor.error}")
         self.create_timer(1.0 / self.p.status_hz, self._publish_status)
+
+    def _on_power(self, sleeping: bool) -> None:
+        if sleeping:
+            self.timer.cancel()
+        else:
+            self._previous = time.monotonic()      # no giant dt on the first step
+            self.timer.reset()
 
     def _read_body(self):
         accel, gyro, temperature = self.sensor.read()

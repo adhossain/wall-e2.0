@@ -130,6 +130,13 @@ class OledPanel:
         if self.available and Image is not None:
             self.display(Image.new("1", (self.width, self.height), 0))
 
+    def on(self) -> None:
+        if self.available:
+            try:
+                self._command(0xAF)
+            except OSError:
+                pass
+
     def off(self) -> None:
         if self.available:
             try:

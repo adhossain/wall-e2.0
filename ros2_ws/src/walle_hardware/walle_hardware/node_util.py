@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import math
+import time
 from types import SimpleNamespace
 
 import rclpy
@@ -72,6 +73,52 @@ def declare(node: Node, defaults: dict) -> SimpleNamespace:
     return SimpleNamespace(**values)
 
 
+# -- power mode ---------------------------------------------------------------
+# The web bridge decides when the robot is idle and publishes "sleep" or
+# "awake" here (latched). Nodes pause their sensors while asleep; anything
+# that receives a command while asleep asks for a wake on POWER_REQUEST.
+POWER_TOPIC = "/walle/power_mode"
+POWER_REQUEST = "/walle/power_request"
+
+
+def watch_power_mode(node: Node, on_change) -> None:
+    """Call on_change(sleeping: bool) whenever the power mode changes."""
+    state = {"sleeping": False}
+
+    def callback(msg: String) -> None:
+        sleeping = msg.data.strip() == "sleep"
+        if sleeping != state["sleeping"]:
+            state["sleeping"] = sleeping
+            on_change(sleeping)
+
+    node.create_subscription(String, POWER_TOPIC, callback, LATCHED)
+
+
+# -- fixed transforms ------------------------------------------------------------
+# The guards only need the lidar's yaw on the robot, which never changes. A
+# tf2 TransformListener would also take every /tf message (odometry, ~20 Hz)
+# into Python just to throw it away, and in rclpy that costs real CPU. So
+# read the latched /tf_static once instead.
+STATIC_TF = QoSProfile(depth=100, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                       reliability=ReliabilityPolicy.RELIABLE)
+
+
+def yaw_of(q) -> float:
+    return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+
+
+def watch_static_yaw(node: Node, parent: str, on_yaw) -> None:
+    """Call on_yaw(child_frame, yaw_rad) for each fixed transform from parent."""
+    from tf2_msgs.msg import TFMessage
+
+    def callback(msg) -> None:
+        for transform in msg.transforms:
+            if transform.header.frame_id == parent:
+                on_yaw(transform.child_frame_id, yaw_of(transform.transform.rotation))
+
+    node.create_subscription(TFMessage, "/tf_static", callback, STATIC_TF)
+
+
 def _clean(value):
     """JSON cannot hold NaN or infinity; the browser gets null instead."""
     if isinstance(value, float) and not math.isfinite(value):
@@ -94,9 +141,17 @@ class StatusPublisher:
         self.hardware_id = hardware_id or self.name
         self._status = node.create_publisher(String, "~/status", LATCHED)
         self._diag = node.create_publisher(DiagnosticArray, "/diagnostics", 10)
+        self._last_diag = 0.0
+        self._last_level = None
 
     def publish(self, status: dict, level: int = OK, message: str = "") -> None:
         self._status.publish(String(data=dumps(status)))
+        # Diagnostics at most once a second (or at once when the level
+        # changes): fourteen nodes at their status rates made ~55 msg/s.
+        now = time.monotonic()
+        if level == self._last_level and now - self._last_diag < 1.0:
+            return
+        self._last_diag, self._last_level = now, level
         diag = DiagnosticStatus(level=level, name=f"walle/{self.name}",
                                 message=message or ("ok" if level == OK else "fault"),
                                 hardware_id=self.hardware_id)

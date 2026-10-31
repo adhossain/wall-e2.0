@@ -109,7 +109,11 @@ class IrNode(Node):
         except Exception as exc:
             self.error = gpio.explain(exc)
             self.get_logger().info(f"IR receiver unavailable: {self.error}")
-        self.create_timer(0.05, self._release_check)
+        # A plain thread, idle on an Event until a key is held: an rclpy
+        # timer at 20 Hz cost CPU every second the remote sat unused.
+        self._held = threading.Event()
+        self._running = True
+        threading.Thread(target=self._release_loop, name="ir-release", daemon=True).start()
         self.create_timer(1.0 / self.p.status_hz, self._publish_status)
 
     def _on_params(self, params) -> SetParametersResult:
@@ -163,12 +167,21 @@ class IrNode(Node):
                         self._emit(self._active, False)
                     self._active = action
                     self._emit(action, True)
+                    self._held.set()
             else:
                 self._emit(action, True)
 
     def _repeat(self) -> None:
         with self._lock:
             self.last_time = time.monotonic()
+
+    def _release_loop(self) -> None:
+        while self._running:
+            self._held.wait()
+            time.sleep(0.05)
+            self._release_check()
+            if self._active is None:
+                self._held.clear()
 
     def _release_check(self) -> None:
         """A held button stops repeating when released; turn that into key-up.
@@ -200,6 +213,8 @@ class IrNode(Node):
         self.status.publish(status, OK if self.available else WARN, self.error or "ok")
 
     def shutdown(self) -> None:
+        self._running = False
+        self._held.set()
         if self._callback is not None:
             try:
                 self._callback.cancel()

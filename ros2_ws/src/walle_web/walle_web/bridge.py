@@ -29,7 +29,7 @@ import threading
 import time
 
 from rcl_interfaces.msg import Parameter as ParameterMsg
-from rcl_interfaces.msg import ParameterType, ParameterValue
+from rcl_interfaces.msg import ParameterType, ParameterValue, SetParametersResult
 from rcl_interfaces.srv import SetParameters
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.node import Node
@@ -38,8 +38,8 @@ from sensor_msgs.msg import BatteryState, CompressedImage, Imu, LaserScan, Range
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
 
-from walle_hardware.node_util import LATCHED, SENSOR, dumps
-from walle_interfaces.msg import CliffState, DriveCommand, GimbalCommand
+from walle_hardware.node_util import LATCHED, POWER_REQUEST, POWER_TOPIC, SENSOR, dumps
+from walle_interfaces.msg import DriveCommand, GimbalCommand
 
 from . import config, mapping, wifi
 
@@ -51,6 +51,9 @@ except ImportError:  # pragma: no cover
 STATUS_NODES = ("base", "imu", "power", "sonar", "gimbal", "lidar", "leds", "buzzer",
                 "ir_remote", "oled", "behaviours", "vision", "scan_filter")
 STATUS_STALE_S = 5.0
+# camera_ros FrameDurationLimits tops out at 1040311 us: about one frame a
+# second, the nearest it gets to "off" without stopping its service.
+CAMERA_SLOWEST_FPS = 1_000_000 / 1_040_311
 SERVO_AXES = {"pan": "pan", "tilt": "tilt"}
 NAN = float("nan")
 
@@ -77,7 +80,10 @@ def cpu_temperature() -> float:
 
 
 def _param(name: str, value) -> ParameterMsg:
-    if isinstance(value, bool):
+    if isinstance(value, (list, tuple)):
+        v = ParameterValue(type=ParameterType.PARAMETER_INTEGER_ARRAY,
+                           integer_array_value=[int(x) for x in value])
+    elif isinstance(value, bool):
         v = ParameterValue(type=ParameterType.PARAMETER_BOOL, bool_value=value)
     elif isinstance(value, int):
         v = ParameterValue(type=ParameterType.PARAMETER_INTEGER, integer_value=value)
@@ -94,6 +100,9 @@ class Bridge(Node):
         for name, attribute in config.PARAMETERS.items():
             self.declare_parameter(name, getattr(config, attribute))
             setattr(config, attribute, self.get_parameter(name).value)
+        # Live changes apply at once (e.g. power.idle_timeout_s 0 while
+        # calibrating, so the robot does not doze off mid-measurement).
+        self.add_on_set_parameters_callback(self._on_params)
 
         self.speed = int(config.DEFAULT_SPEED)
         self.drive_state = {"direction": "stop", "steer": 0.0}
@@ -105,7 +114,6 @@ class Bridge(Node):
         self._lock = threading.RLock()
 
         self.statuses: dict[str, tuple[dict, float]] = {}
-        self.cliff: tuple[CliffState, float] | None = None
         self.front_range: tuple[Range, float] | None = None
         self.scan: LaserScan | None = None
         self.imu_tilt = (0.0, 0.0)
@@ -113,6 +121,7 @@ class Bridge(Node):
         # console shows camera_ros's own JPEG (encoded in C++, full rate);
         # with one running, the vision node's frames with their overlays.
         self._frames: dict[str, bytes | None] = {"camera": None, "vision": None}
+        self._camera_stamps: list[float] = []
         self.frame_condition = threading.Condition()
 
         self.drive_pub = self.create_publisher(DriveCommand, "/cmd_drive", 10)
@@ -127,10 +136,9 @@ class Bridge(Node):
         for name in STATUS_NODES:
             self.create_subscription(String, f"/{name}/status",
                                      lambda m, n=name: self._on_status(n, m), LATCHED)
-        self.create_subscription(CliffState, "/cliff/state", self._on_cliff, SENSOR)
         self.create_subscription(Range, "/range/front", self._on_range, SENSOR)
         self.create_subscription(LaserScan, "/scan", self._on_scan, SENSOR)
-        self.create_subscription(Imu, "/imu/data", self._on_imu, SENSOR)
+        self.imu_sub = None          # only while recording a map (tilt count)
         self.create_subscription(BatteryState, "/battery", self._on_battery, 10)
         latest = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         self.create_subscription(CompressedImage, "/vision/image/compressed",
@@ -144,8 +152,31 @@ class Bridge(Node):
         self._client_group = ReentrantCallbackGroup()
         self.wifi = wifi.manager()
         self.recorder = mapping.BagRecorder(self)
+
+        # -- power: sleep when idle, wake on any command ------------------
+        self.sleeping = False
+        self.last_activity = time.monotonic()
+        self.power_error = ""
+        self._camera_reasserted = 0.0
+        current = self._read_cpufreq("scaling_governor")
+        # A restart while asleep would otherwise adopt the sleep governor as
+        # the awake one and leave the CPU slow for good.
+        self.awake_governor = config.AWAKE_GOVERNOR or (
+            "ondemand" if current in ("", config.SLEEP_GOVERNOR) else current)
+        self._set_governor(self.awake_governor)
+        self.power_pub = self.create_publisher(String, POWER_TOPIC, LATCHED)
+        self.power_pub.publish(String(data="awake"))
+        self.create_subscription(String, POWER_REQUEST,
+                                 lambda m: self.wake(m.data or "request"), 10)
         self.create_timer(0.1, self._drive_tick)
         self.create_timer(1.0, self._slow_tick)
+
+    def _on_params(self, params) -> SetParametersResult:
+        for param in params:
+            attribute = config.PARAMETERS.get(param.name)
+            if attribute:
+                setattr(config, attribute, param.value)
+        return SetParametersResult(successful=True)
 
     # ======================================================================
     # ROS plumbing
@@ -217,9 +248,6 @@ class Bridge(Node):
         data, received = self.statuses.get(name, ({}, 0.0))
         return data if time.monotonic() - received < STATUS_STALE_S else {}
 
-    def _on_cliff(self, msg: CliffState) -> None:
-        self.cliff = (msg, time.monotonic())
-
     def _on_range(self, msg: Range) -> None:
         self.front_range = (msg, time.monotonic())
 
@@ -243,7 +271,19 @@ class Bridge(Node):
         """The frame the console should show right now."""
         return self._frames[self._stream()] or self._frames["camera"]
 
+    def camera_fps(self) -> float:
+        stamps = self._camera_stamps
+        if len(stamps) < 2 or time.monotonic() - stamps[-1] > 2.0:
+            return 0.0
+        return round((len(stamps) - 1) / (stamps[-1] - stamps[0]), 1)
+
     def _on_frame(self, source: str, msg: CompressedImage) -> None:
+        if self.sleeping and config.PAUSE_CAMERA:
+            return                  # camera paused: relay nothing, keep the last frame
+        if source == "camera":
+            self._camera_stamps.append(time.monotonic())
+            if len(self._camera_stamps) > 30:
+                self._camera_stamps.pop(0)
         if source != self._stream() and self._frames[source] is not None:
             self._frames[source] = bytes(msg.data)       # keep it fresh, wake no one
             return
@@ -295,17 +335,11 @@ class Bridge(Node):
     # Driving
     # ======================================================================
     def cliff_safe(self) -> bool:
-        """Same test as the base node's guard, so a refused press can say
-        why instead of silently doing nothing."""
-        if not self.cliff_guard_on():
-            return True                  # switched off from the console
-        if self.cliff is None or time.monotonic() - self.cliff[1] > 0.5:
-            return False
-        msg = self.cliff[0]
-        if msg.bypassed:
-            return True
-        latched = self.node_status("base").get("cliff", {}).get("latched", False)
-        return msg.healthy and not (msg.detected or msg.below or latched)
+        """The base node's own verdict, so a refused press can say why.
+        It already folds in the latch, the low-battery bypass and the
+        console switch. No base status means nothing can be vouched for."""
+        cliff = self.node_status("base").get("cliff")
+        return bool(cliff) and not cliff.get("blocks_forward", True)
 
     def cliff_guard_on(self) -> bool:
         """The base node's cliff.guard. Assume ON unless it says otherwise:
@@ -313,19 +347,10 @@ class Bridge(Node):
         return self.node_status("base").get("cliff", {}).get("guard", True) is not False
 
     def cliff_reason(self) -> str:
-        """Why forward is refused, in the order the operator should act on.
-        The latch comes before the sensor's own fault because it outlives the
-        trip: once the beam is back over floor there is nothing detected,
-        and the real answer is that the car has not backed away yet."""
-        if self.cliff is None:
-            return "cliff sensor silent (power node not running?)"
-        msg = self.cliff[0]
-        if msg.detected:
-            return "cliff ahead"
-        if self.node_status("base").get("cliff", {}).get("latched"):
-            return (f"cliff latch held -- reverse {config.CLIFF_CLEAR_REVERSE_M * 100:.0f} cm "
-                    "or send cliffReset")
-        return msg.fault or "cliff sensor unavailable"
+        cliff = self.node_status("base").get("cliff")
+        if not cliff:
+            return "base node not running"
+        return cliff.get("reason") or "cliff ahead"
 
     def apply_drive(self) -> None:
         direction = self.drive_state["direction"]
@@ -358,7 +383,120 @@ class Bridge(Node):
             self.last_event = "link timeout, motors stopped"
         self.apply_drive()
 
+    # ======================================================================
+    # Power
+    # ======================================================================
+    CPUFREQ = "/sys/devices/system/cpu/cpufreq/policy0"
+
+    def _read_cpufreq(self, name: str) -> str:
+        try:
+            with open(f"{self.CPUFREQ}/{name}", encoding="utf-8") as handle:
+                return handle.read().strip()
+        except OSError:
+            return ""
+
+    def _set_governor(self, governor: str) -> None:
+        """All four cores share policy0. Writable by the service's group
+        thanks to /etc/tmpfiles.d/walle-cpufreq.conf (setup_pi.sh)."""
+        if not governor:
+            return
+        try:
+            with open(f"{self.CPUFREQ}/scaling_governor", "w", encoding="utf-8") as handle:
+                handle.write(governor)
+            self.power_error = ""
+        except OSError as exc:
+            self.power_error = f"CPU governor unchanged: {exc.strerror or exc}"
+            self.get_logger().warning(self.power_error, throttle_duration_sec=60.0)
+
+    def _set_camera_fps(self, fps: float) -> None:
+        """Cap the camera's frame rate (camera_ros FrameDurationLimits, in
+        us). Asleep, 10 fps instead of 30 cuts both the JPEG encoding and the
+        relay through this process by about two thirds. In a thread: the
+        camera service may be slow to answer, and this runs on a timer."""
+        if not fps:
+            return
+        duration = int(round(1_000_000 / float(fps)))
+
+        def apply() -> None:
+            error = self.set_params("camera", {"FrameDurationLimits": [duration, duration]})
+            if error:
+                self.get_logger().warning(f"camera frame rate unchanged: {error}")
+        threading.Thread(target=apply, daemon=True).start()
+
+    def busy(self) -> str:
+        """Why the robot is not idle, or '' if it is."""
+        if self.manual_active:
+            return "driving"
+        if self.mode() != "none":
+            return f"mode {self.mode()}"
+        if self.recorder.recording:
+            return "recording a map"
+        return ""
+
+    def sleep(self, reason: str = "requested") -> dict:
+        busy = self.busy()
+        if busy and reason == "idle":
+            return {"status": "error", "message": f"not idle: {busy}"}
+        self.stop_autonomy()
+        self.drive_state = {"direction": "stop", "steer": 0.0}
+        self.apply_drive()
+        self.manual_active = False
+        self.sleeping = True
+        self.power_pub.publish(String(data="sleep"))
+        self._set_governor(config.SLEEP_GOVERNOR)
+        self._set_camera_fps(self._sleep_camera_fps())
+        self._camera_reasserted = time.monotonic()
+        video = "camera paused" if config.PAUSE_CAMERA else "video stays on"
+        self.last_event = f"asleep ({reason}) -- {video}, network on; any command wakes it"
+        self.get_logger().info(self.last_event)
+        return {"status": "ok", "sleeping": True}
+
+    def wake(self, reason: str = "command") -> dict:
+        self.last_activity = time.monotonic()
+        if not self.sleeping:
+            return {"status": "ok", "sleeping": False}
+        self.sleeping = False
+        self.power_pub.publish(String(data="awake"))
+        self._set_governor(self.awake_governor)
+        self._set_camera_fps(config.AWAKE_CAMERA_FPS)
+        self.last_event = f"awake ({reason}) -- sensors back in a second or two"
+        self.get_logger().info(self.last_event)
+        return {"status": "ok", "sleeping": False}
+
+    def power_status(self) -> dict:
+        idle = time.monotonic() - self.last_activity
+        mhz = self._read_cpufreq("scaling_cur_freq")
+        return {"mode": "sleep" if self.sleeping else "awake",
+                "idle_s": round(idle),
+                "idle_timeout_s": config.IDLE_TIMEOUT_S,
+                "busy": self.busy(),
+                "governor": self._read_cpufreq("scaling_governor"),
+                "camera": ("paused" if self.sleeping and config.PAUSE_CAMERA
+                           else f"{self.camera_fps()} fps"),
+                "cpu_mhz": int(mhz) // 1000 if mhz.isdigit() else None,
+                "error": self.power_error}
+
+    def _sleep_camera_fps(self) -> float:
+        return CAMERA_SLOWEST_FPS if config.PAUSE_CAMERA else config.SLEEP_CAMERA_FPS
+
     def _slow_tick(self) -> None:
+        # The camera service may restart mid-sleep (crash, manual restart)
+        # and come back at full rate; re-assert the sleep rate now and then.
+        if self.sleeping and time.monotonic() - self._camera_reasserted > 30.0:
+            self._camera_reasserted = time.monotonic()
+            self._set_camera_fps(self._sleep_camera_fps())
+        if self.recorder.recording and self.imu_sub is None:
+            self.imu_sub = self.create_subscription(Imu, "/imu/data", self._on_imu, SENSOR)
+        elif not self.recorder.recording and self.imu_sub is not None:
+            self.destroy_subscription(self.imu_sub)
+            self.imu_sub = None
+            self.imu_tilt = (0.0, 0.0)
+        if not self.sleeping:
+            if self.busy():
+                self.last_activity = time.monotonic()
+            elif (config.IDLE_TIMEOUT_S
+                  and time.monotonic() - self.last_activity > config.IDLE_TIMEOUT_S):
+                self.sleep("idle")
         self.recorder.check()
         self.ui_state_pub.publish(String(data=dumps({"mode": self.mode(),
                                                      "wifi": self.wifi.status()})))
@@ -386,6 +524,8 @@ class Bridge(Node):
             return {"status": "error", "message": "empty command"}
         self.last_command_at = time.monotonic()
         head = command.split()[0]
+        if head not in ("sleep", "get_info"):
+            self.wake(f"command {head}")
         argument = command[len(head):].strip()
         with self._lock:
             handler = EXACT.get(command)
@@ -403,6 +543,7 @@ class Bridge(Node):
 
     def _execute_structured(self, payload: dict) -> dict:
         title = payload.get("title") or payload.get("type")
+        self.wake(f"command {title}")
         data = payload.get("data")
         if title == "findColorSet" and isinstance(data, (list, tuple)) and len(data) >= 3:
             self.vision(f"color {int(data[0])} {int(data[1])} {int(data[2])}")
@@ -478,7 +619,7 @@ class Bridge(Node):
             "mode": self.mode(),
             "behaviour": behaviours,
             "ranger": sonar,
-            "camera": vision.get("camera") or self._down("vision", mode="none", fps=0),
+            "camera": self._camera_status(vision),
             "servos": gimbal.get("servos", {}),
             "servo_home": gimbal.get("servo_home", {}),
             "gimbal_limits": gimbal.get("limits", {}),
@@ -499,8 +640,22 @@ class Bridge(Node):
             "cpu": psutil.cpu_percent() if psutil else 0.0,
             "ram": psutil.virtual_memory().percent if psutil else 0.0,
             "last_event": self.last_event,
+            "power": self.power_status(),
             "nodes": {name: bool(self.node_status(name)) for name in STATUS_NODES},
         }
+
+    def _camera_status(self, vision: dict) -> dict:
+        """The vision node's view, with the frame rate and liveness of the
+        camera stream measured here whenever no camera mode is running."""
+        camera = dict(vision.get("camera") or self._down("vision", mode="none"))
+        if self.sleeping and config.PAUSE_CAMERA:
+            camera.update({"fps": 0.0, "available": True, "error": "paused while asleep"})
+        elif camera.get("mode", "none") == "none":
+            fps = self.camera_fps()
+            camera["fps"] = fps
+            camera["available"] = fps > 0
+            camera["error"] = "" if fps > 0 else "no frames from the camera service"
+        return camera
 
     def health_items(self) -> list[dict]:
         """Every piece of hardware, in roughly power-on order. Absent on
@@ -512,7 +667,7 @@ class Bridge(Node):
         power = self.node_status("power")
         sonar = self.node_status("sonar")
         lidar = self.node_status("lidar")
-        vision = self.node_status("vision").get("camera", {})
+        vision = self._camera_status(self.node_status("vision"))
         imu = self.node_status("imu")
         leds = self.node_status("leds")
         ir = self.node_status("ir_remote")
@@ -898,6 +1053,9 @@ def _wifi_mode(mode: str):
 
 
 EXACT = {
+    # power
+    "sleep": lambda b: b.sleep("requested"),
+    "wake": lambda b: b.wake("requested"),
     # driving
     "forward": _drive(direction="forward"),
     "backward": _drive(direction="backward"),

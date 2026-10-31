@@ -21,7 +21,7 @@ from rclpy.node import Node
 
 from .drivers import i2c
 from .drivers.oled import OledPanel
-from .node_util import LATCHED, OK, SENSOR, WARN, StatusPublisher, declare, run
+from .node_util import LATCHED, OK, SENSOR, WARN, StatusPublisher, declare, run, watch_power_mode
 
 try:
     from PIL import Image, ImageDraw, ImageFont
@@ -29,7 +29,8 @@ except ImportError:  # pragma: no cover
     Image = ImageDraw = ImageFont = None
 
 DEFAULTS = {"i2c_bus": 1, "address": 0x3C, "controller": "sh1106", "title": "Wall-E",
-            "refresh_s": 1.0}
+            "refresh_s": 1.0,
+            "rotate_180": False}     # panel mounted upside down
 
 
 def local_ip() -> str:
@@ -63,10 +64,20 @@ class OledNode(Node):
         self.create_subscription(String, "/walle/ui_state", self._on_ui, LATCHED)
         self.create_subscription(String, "/oled/message", self._on_message, 10)
         if self.panel.available:
-            self.create_timer(self.p.refresh_s, self._draw)
+            self.draw_timer = self.create_timer(self.p.refresh_s, self._draw)
+            watch_power_mode(self, self._on_power)
         else:
             self.get_logger().info(f"OLED not shown: {self.panel.error}")
         self.create_timer(5.0, self._publish_status)
+
+    def _on_power(self, sleeping: bool) -> None:
+        if sleeping:
+            self.draw_timer.cancel()
+            self.panel.clear()
+            self.panel.off()
+        else:
+            self.panel.on()
+            self.draw_timer.reset()
 
     def _on_battery(self, msg: BatteryState) -> None:
         self.battery = msg
@@ -92,7 +103,7 @@ class OledNode(Node):
         draw.line((0, 11, 127, 11), fill=255)
         if time.monotonic() < self.message_until:
             text((0, 16), self.message)
-            self.panel.display(image)
+            self._show(image)
             return
 
         # On the access point the IP is fixed and useless, so show the AP
@@ -115,6 +126,11 @@ class OledNode(Node):
         fill = int(21 * max(0, min(100, percent)) / 100)
         if fill:
             draw.rectangle((105, 40, 105 + fill, 48), outline=255, fill=255)
+        self._show(image)
+
+    def _show(self, image) -> None:
+        if self.p.rotate_180:
+            image = image.rotate(180)
         self.panel.display(image)
 
     def _publish_status(self) -> None:

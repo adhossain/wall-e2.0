@@ -161,10 +161,8 @@ class VisionNode(Node):
         # Depth 1: always the newest frame, never a queue of stale ones.
         self.raw_sub = None
         self._update_subscription()
-        # The camera's JPEG stream, only counted -- this is how the status
-        # knows the camera is alive (and its rate) while no mode is running.
-        self._jpeg_stamps: list[float] = []
-        self.create_subscription(CompressedImage, self.p.jpeg_topic, self._on_jpeg, LATEST)
+        # While no mode runs this node takes no frames at all; the web bridge
+        # measures the camera's JPEG stream it is already relaying.
         self.create_subscription(String, "/vision/command", self._on_command, 10)
         self.create_timer(0.5, self._publish_status)
         self.create_timer(0.5, self._night_tick)
@@ -222,18 +220,6 @@ class VisionNode(Node):
             self.destroy_subscription(self.raw_sub)
             self.raw_sub = None
             self._last_publish = 0.0
-
-    def _on_jpeg(self, _msg: CompressedImage) -> None:
-        now = time.monotonic()
-        self._jpeg_stamps.append(now)
-        if len(self._jpeg_stamps) > 30:
-            self._jpeg_stamps.pop(0)
-
-    def camera_fps(self) -> float:
-        stamps = self._jpeg_stamps
-        if len(stamps) < 2 or time.monotonic() - stamps[-1] > self.p.stale_s:
-            return 0.0
-        return round((len(stamps) - 1) / (stamps[-1] - stamps[0]), 1)
 
     def set_mode(self, mode: str) -> None:
         if mode not in MODES:
@@ -596,9 +582,9 @@ class VisionNode(Node):
 
     # -- status ----------------------------------------------------------------
     def _publish_status(self) -> None:
-        camera_fps = self.camera_fps()
         processing = self.raw_sub is not None
-        fresh = camera_fps > 0 or (time.monotonic() - self._last_frame < self.p.stale_s)
+        camera_up = self.count_publishers(self.p.jpeg_topic) > 0
+        fresh = (time.monotonic() - self._last_frame < self.p.stale_s) if processing else camera_up
         error = IMPORT_ERROR or ("" if fresh else f"no frames on {self.p.image_topic}")
         status = {
             "camera": {
@@ -606,7 +592,7 @@ class VisionNode(Node):
                 "mode": self.mode, "error": error,
                 # What the console shows: the processed stream while a mode
                 # runs, the camera's own JPEG stream otherwise.
-                "fps": (self.fps if processing else camera_fps) if fresh else 0.0,
+                "fps": (self.fps if processing and fresh else None),   # bridge fills when idle
                 "stream": "/vision/image/compressed" if self.mode != "none"
                 else self.p.jpeg_topic,
                 "color_found": self.color_found, "line_center": self._line_center,

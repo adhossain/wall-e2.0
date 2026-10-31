@@ -31,7 +31,7 @@ from rclpy.node import Node
 from sensor_msgs.msg import LaserScan
 
 from .drivers.rplidar_c1 import Lidar
-from .node_util import ERROR, OK, SENSOR, WARN, StatusPublisher, declare, run
+from .node_util import ERROR, OK, SENSOR, WARN, StatusPublisher, declare, run, watch_power_mode
 
 DEFAULTS = {
     "port": "",                 # blank: first /dev/serial/by-id/* or /dev/ttyUSB*
@@ -57,6 +57,8 @@ class LidarNode(Node):
         self.points = 0
         self.driver = Lidar(self._on_rotation, self.p.port)
         self.driver.start()
+        watch_power_mode(self, lambda sleeping: self.driver.pause() if sleeping
+                         else self.driver.resume())
         self.create_timer(1.0 / self.p.status_hz, self._publish_status)
 
     def _on_rotation(self, t_start: float, t_end: float, samples: list) -> None:
@@ -142,7 +144,7 @@ class LidarNode(Node):
             "available": self.driver.available,
             "fault": "" if self.driver.available else self.driver.fault,
             "port": self.driver.port,
-            "rate_hz": round(self.rate_hz(), 1),
+            "rate_hz": round(self.rate_hz(), 1) if fresh else 0.0,
             "points": self.points,
             "fresh": fresh,
             "rotations": self.rotations,

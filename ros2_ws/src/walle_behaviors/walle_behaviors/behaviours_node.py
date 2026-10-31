@@ -29,12 +29,11 @@ import time
 
 from rcl_interfaces.msg import SetParametersResult
 from rclpy.node import Node
-from rclpy.time import Time
 from sensor_msgs.msg import Imu, LaserScan, Range
 from std_msgs.msg import String
-from tf2_ros import Buffer, TransformListener
 
-from walle_hardware.node_util import LATCHED, OK, SENSOR, StatusPublisher, declare, run
+from walle_hardware.node_util import (LATCHED, OK, SENSOR, StatusPublisher, declare, run,
+                                     watch_static_yaw)
 from walle_hardware.scan_geometry import nearest_in_sector, robot_points
 from walle_interfaces.msg import CliffState, DriveCommand, GimbalCommand
 
@@ -77,10 +76,6 @@ DEFAULTS = {
 }
 
 
-def _yaw(q) -> float:
-    return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
-
-
 class BehavioursNode(Node):
     def __init__(self) -> None:
         super().__init__("behaviours")
@@ -106,19 +101,18 @@ class BehavioursNode(Node):
         self.base = ({}, 0.0)
         self.sonar = ({}, 0.0)
         self.gimbal = ({}, 0.0)
-        self.laser_yaw = None
-        self.tf_buffer = Buffer()
-        self.tf_listener = TransformListener(self.tf_buffer, self)
+        self.laser_yaw: dict[str, float] = {}
+        watch_static_yaw(self, self.p.base_frame_id,
+                         lambda frame, yaw: self.laser_yaw.__setitem__(frame, yaw))
 
         self.drive_pub = self.create_publisher(DriveCommand, "/cmd_drive", 10)
         self.gimbal_pub = self.create_publisher(GimbalCommand, "/gimbal/cmd", 10)
         self.status = StatusPublisher(self, "behaviour engine")
         self.create_subscription(String, "/behaviour/mode", lambda m: self.start_mode(m.data), 10)
-        self.create_subscription(Range, "/range/front", lambda m: self._cache("front", m), SENSOR)
-        self.create_subscription(Range, "/range/rear", lambda m: self._cache("rear", m), SENSOR)
-        self.create_subscription(CliffState, "/cliff/state", self._on_cliff, SENSOR)
-        self.create_subscription(LaserScan, "/scan_filtered", self._on_scan, SENSOR)
-        self.create_subscription(Imu, "/imu/data", self._on_imu, SENSOR)
+        # Sensor streams only while a mode runs: an idle engine taking ~150
+        # messages a second into Python cost half a core for nothing.
+        self.sensor_subs: list = []
+        self.create_timer(0.2, self._reconcile_sensors)
         self.create_subscription(String, "/base/status", lambda m: self._json("base", m), LATCHED)
         self.create_subscription(String, "/sonar/status", lambda m: self._json("sonar", m), LATCHED)
         self.create_subscription(String, "/gimbal/status", lambda m: self._json("gimbal", m), LATCHED)
@@ -131,6 +125,28 @@ class BehavioursNode(Node):
         for param in params:
             setattr(self.p, param.name.replace(".", "_"), param.value)
         return SetParametersResult(successful=True)
+
+    def _reconcile_sensors(self) -> None:
+        """Subscribe or unsubscribe on the executor thread; start_mode can
+        also run on the worker thread."""
+        wanted = self.mode != "none"
+        if wanted and not self.sensor_subs:
+            self.sensor_subs = [
+                self.create_subscription(Range, "/range/front",
+                                         lambda m: self._cache("front", m), SENSOR),
+                self.create_subscription(Range, "/range/rear",
+                                         lambda m: self._cache("rear", m), SENSOR),
+                self.create_subscription(CliffState, "/cliff/state", self._on_cliff, SENSOR),
+                self.create_subscription(LaserScan, "/scan_filtered", self._on_scan, SENSOR),
+                self.create_subscription(Imu, "/imu/data", self._on_imu, SENSOR),
+            ]
+        elif not wanted and self.sensor_subs:
+            for sub in self.sensor_subs:
+                self.destroy_subscription(sub)
+            self.sensor_subs = []
+            # Never let a later mode start on minutes-old readings.
+            self.ranges = {"front": None, "rear": None}
+            self.cliff = self.scan = self.imu = None
 
     # -- caches --------------------------------------------------------------
     def _cache(self, which: str, msg: Range) -> None:
@@ -197,14 +213,10 @@ class BehavioursNode(Node):
         """Nearest lidar return in a robot-bearing sector, metres, or None."""
         if not self.lidar_available():
             return None
-        if self.laser_yaw is None:
-            try:
-                t = self.tf_buffer.lookup_transform(self.p.base_frame_id,
-                                                    self.scan[0].header.frame_id, Time())
-                self.laser_yaw = _yaw(t.transform.rotation)
-            except Exception:
-                return None
-        return nearest_in_sector(robot_points(self.scan[0], self.laser_yaw), centre, half)
+        yaw = self.laser_yaw.get(self.scan[0].header.frame_id)
+        if yaw is None:
+            return None
+        return nearest_in_sector(robot_points(self.scan[0], yaw), centre, half)
 
     # -- driving -------------------------------------------------------------
     def drive(self, speed: float, steer: float = 0.0) -> None:

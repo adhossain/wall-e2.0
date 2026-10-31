@@ -49,7 +49,7 @@ from walle_interfaces.msg import CliffState
 from . import calibration
 from .drivers import i2c
 from .drivers.adc import make_adc
-from .node_util import ERROR, OK, SENSOR, WARN, StatusPublisher, declare, run
+from .node_util import ERROR, OK, SENSOR, WARN, StatusPublisher, declare, run, watch_power_mode
 
 DEFAULTS = {
     "i2c_bus": 1,
@@ -137,6 +137,8 @@ class PowerNode(Node):
         # The guard uses /cliff/state, which never carries a discarded spike.
         self.cliff_raw_pub = self.create_publisher(Float32, "/cliff/raw", SENSOR)
         self.status = StatusPublisher(self, f"ADC at 0x{self.p.address:02X}")
+        self.sleeping = False
+        watch_power_mode(self, self._on_power)
         self.create_timer(1.0 / self.p.status_hz, self._publish_status)
 
         if not self.adc.available:
@@ -147,6 +149,17 @@ class PowerNode(Node):
         self._running = True
         self._thread = threading.Thread(target=self._loop, name="adc", daemon=True)
         self._thread.start()
+
+    def _on_power(self, sleeping: bool) -> None:
+        """Asleep: no cliff sampling (the car is not moving), battery and
+        current only now and then. Awake: the cliff sensor must re-prove a
+        full steady window before the guard trusts it again."""
+        if not sleeping:
+            self._window.clear()
+            self._below = self._above = 0
+            self.healthy = False
+            self.fault = "waking up"
+        self.sleeping = sleeping
 
     # -- the one thread that talks to the chip --------------------------------
     def _loop(self) -> None:
@@ -160,10 +173,14 @@ class PowerNode(Node):
                 # Fill the filter quickly at start-up so the UI has a reading
                 # within a second rather than ten.
                 filling = len(self.samples) < self.samples.maxlen
-                next_battery = now + (0.3 if filling else self.p.battery_poll_s)
+                idle_poll = 10.0 if self.sleeping else self.p.battery_poll_s
+                next_battery = now + (0.3 if filling else idle_poll)
             if self.p.current_enabled and now >= next_current:
                 self._read_current()
-                next_current = now + self.p.current_poll_s
+                next_current = now + (2.0 if self.sleeping else self.p.current_poll_s)
+            if self.sleeping:
+                time.sleep(0.2)
+                continue
             if not self.p.cliff_enabled:
                 time.sleep(0.05)
                 continue
@@ -266,7 +283,8 @@ class PowerNode(Node):
         # spike decodes as "something very close", i.e. solid floor, so over
         # an edge the sensor would alternate between genuine low readings and
         # false floor. Anything well above the floor reading is discarded.
-        self.cliff_raw_pub.publish(Float32(data=float(voltage)))
+        if self.cliff_raw_pub.get_subscription_count():      # only for calibration tools
+            self.cliff_raw_pub.publish(Float32(data=float(voltage)))
         if voltage > self.max_plausible:
             self.spikes += 1
             return

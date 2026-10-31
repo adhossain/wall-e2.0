@@ -62,6 +62,14 @@ COMMAND_WATCHDOG_SECONDS = 1.5
 IR_STEER_FRACTION = 0.6
 CLIFF_CLEAR_REVERSE_M = 0.05
 
+# -- Power: sleep when idle ----------------------------------------------------
+IDLE_TIMEOUT_S = 300        # 0 = never sleep on its own
+SLEEP_GOVERNOR = "powersave"   # 600 MHz on a Pi 4
+AWAKE_GOVERNOR = ""         # "" = whatever the system had at start-up
+PAUSE_CAMERA = True         # asleep: camera at its slowest, video not relayed
+SLEEP_CAMERA_FPS = 10       # only if PAUSE_CAMERA is False; 0 = leave it alone
+AWAKE_CAMERA_FPS = 30
+
 # -- ROS parameter name -> this module's attribute ----------------------------------
 PARAMETERS = {
     "http_host": "HTTP_HOST", "http_port": "HTTP_PORT", "https_enabled": "HTTPS_ENABLED",
@@ -79,4 +87,7 @@ PARAMETERS = {
     "maps.tilt_limit_deg": "MAP_TILT_LIMIT_DEG",
     "default_speed": "DEFAULT_SPEED", "command_watchdog_s": "COMMAND_WATCHDOG_SECONDS",
     "ir_steer_fraction": "IR_STEER_FRACTION",
+    "power.idle_timeout_s": "IDLE_TIMEOUT_S", "power.sleep_governor": "SLEEP_GOVERNOR",
+    "power.awake_governor": "AWAKE_GOVERNOR",
+    "power.pause_camera": "PAUSE_CAMERA", "power.sleep_camera_fps": "SLEEP_CAMERA_FPS", "power.awake_camera_fps": "AWAKE_CAMERA_FPS",
 }

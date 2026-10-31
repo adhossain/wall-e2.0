@@ -52,6 +52,7 @@ def main(args=None) -> None:
             bridge.drive_state = {"direction": "stop", "steer": 0.0}
             bridge.apply_drive()
             bridge.recorder.stop()
+            bridge.wake("shutdown")          # never leave the CPU or sensors asleep
         except Exception:
             pass
         executor.shutdown()

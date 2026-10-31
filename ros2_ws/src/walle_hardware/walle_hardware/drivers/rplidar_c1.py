@@ -94,7 +94,15 @@ class Lidar(threading.Thread):
         self.info: dict = {}
         self.resyncs = 0
         self._running = True
+        self.paused = False
         self._ser = None
+
+    def pause(self) -> None:
+        """Stop scanning and the motor (it is most of the lidar's power)."""
+        self.paused = True
+
+    def resume(self) -> None:
+        self.paused = False
 
     def _find_port(self) -> str | None:
         if self.wanted_port:
@@ -189,6 +197,11 @@ class Lidar(threading.Thread):
     def _close(self) -> None:
         if self._ser is not None:
             self._stop_scan()
+            if self.paused:
+                try:
+                    self._send(CMD_MOTOR_SPEED, (0).to_bytes(2, "little"))
+                except Exception:
+                    pass
             try:
                 self._ser.close()
             except Exception:
@@ -198,6 +211,11 @@ class Lidar(threading.Thread):
 
     def run(self) -> None:
         while self._running:
+            if self.paused:
+                self.available = False
+                self.fault = "paused (robot asleep)"
+                time.sleep(0.5)
+                continue
             if not self._open():
                 self._close()
                 time.sleep(2.0)
@@ -205,7 +223,7 @@ class Lidar(threading.Thread):
             parser = SampleParser()
             nudged = False
             last_data = time.monotonic()
-            while self._running:
+            while self._running and not self.paused:
                 try:
                     data = self._ser.read(4096)
                 except Exception as exc:
@@ -238,7 +256,7 @@ class Lidar(threading.Thread):
                         self.available = False
                         break
             self._close()
-            if self._running:
+            if self._running and not self.paused:
                 time.sleep(2.0)
 
     def shutdown(self) -> None:

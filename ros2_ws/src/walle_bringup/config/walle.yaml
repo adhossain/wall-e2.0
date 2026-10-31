@@ -77,11 +77,15 @@ base:
       block_on_fault: false        # true = stop on a sonar pinned at max range too
       rear_sonar: true
       range_stale_s: 1.0
+      # Measured 2026-10-31: front sonar +20 cm from the rear axle, front-most
+      # point (camera lens) +21.5; rear sonar -1 cm, rear-most point -4.5.
+      front_sonar_setback_cm: 1.5
+      rear_sonar_setback_cm: 3.5
     lidar_guard:
       enabled: true
       half_width_deg: 25.0
-      front_overhang_m: 0.14       # lidar to front bumper -- UNMEASURED, generous
-      rear_overhang_m: 0.16        # lidar to rear bumper -- UNMEASURED, generous
+      front_overhang_m: 0.10       # lidar centre to camera lens (most forward), measured 2026-10-31
+      rear_overhang_m: 0.16        # lidar centre to the rear-most point, measured 2026-10-31
       stale_s: 0.5
       laser_frame: laser
     stall:                         # wheels driven, car not moving = blocked low down
@@ -178,10 +182,12 @@ lidar:
 
 scan_filter:
   ros__parameters:
-    # Used everywhere until the per-bearing mask is measured (walle_tools
-    # lidar_mask). Large enough that the robot never sees itself; blinds the
-    # near field, which the sonars and the stall detector cover.
-    self_radius_m: 0.22
+    # Since the 2026-10-31 remount the lidar sits on the top plate, above
+    # everything: a clear-space check found no return closer than 38 cm, so
+    # no per-bearing mask is needed. 5 cm only drops the C1's own
+    # minimum-range noise. If anything is ever mounted up at scan height,
+    # measure a mask with: ros2 run walle_tools lidar_mask
+    self_radius_m: 0.05
 
 leds:
   ros__parameters:
@@ -202,6 +208,7 @@ oled:
   ros__parameters:
     address: 60                    # 0x3C
     controller: sh1106             # random noise on screen = wrong controller
+    rotate_180: true               # panel is mounted upside down
     title: Wall-E
 
 behaviours:
@@ -257,3 +264,15 @@ web:
     default_speed: 55
     command_watchdog_s: 1.5
     ir_steer_fraction: 0.6
+    power:
+      # Sleep after this long with no commands, autonomy, driving or map
+      # recording. Asleep: video, network and the IR receiver stay on; lidar
+      # (motor stopped), sonars, cliff sampling, IMU, LEDs and OLED pause; the
+      # steering servo goes limp; the CPU drops to the sleep governor. Any
+      # command wakes it. 0 = never sleep on its own (the Sleep button works).
+      idle_timeout_s: 300
+      sleep_governor: powersave    # 600 MHz
+      awake_governor: ""           # "" = what the system had at start-up
+      pause_camera: true           # camera at ~1 fps and not relayed while asleep
+      sleep_camera_fps: 10         # used only with pause_camera: false; 0 = unchanged
+      awake_camera_fps: 30
