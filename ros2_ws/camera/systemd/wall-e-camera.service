@@ -1,0 +1,21 @@
+# Reference copy. setup_camera.sh installs it with the user and paths
+# filled in, at /etc/systemd/system/wall-e-camera.service.
+[Unit]
+Description=WALL-E camera (ROS 2 camera_ros)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+Group=@USER@
+SupplementaryGroups=video
+Environment=HOME=@HOME@
+ExecStart=/bin/bash -c 'source /opt/ros/jazzy/setup.bash && source @WS@/install/setup.bash && exec ros2 launch wall_e_bringup camera.launch.py'
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

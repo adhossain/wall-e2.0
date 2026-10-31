@@ -10,6 +10,10 @@ positional). This README assumes you have.
 
 ## Setup
 
+On a fresh Pi, install ROS 2 Jazzy and the camera first:
+`camera/setup_camera.sh` (what it does and why: `docs/ros2-camera-setup.md`).
+Then:
+
 ```bash
 cd ~/wall-e/ros2_ws
 src/walle_bringup/scripts/setup_pi.sh      # apt, boot config, groups, netplan, build, service
@@ -31,7 +35,8 @@ ros2 launch walle_bringup robot.launch.py            # lidar_driver:=rplidar, we
 launch file uses that stream and does not start a second camera_ros
 (`start_camera:=false`, the default). On a robot without that service, pass
 `start_camera:=true` -- with a camera_ros built from source against the
-Raspberry Pi libcamera fork, as in `~/ros2_ws`. Do NOT `apt install
+Raspberry Pi libcamera fork, as in `~/ros2_ws` (`camera/setup_camera.sh`
+builds it). Do NOT `apt install
 ros-jazzy-camera-ros`: it brings ros-jazzy-libcamera, whose upstream
 libcamera.so.0.7 shadows the Pi fork and crashes camera_ros on start-up.
 
