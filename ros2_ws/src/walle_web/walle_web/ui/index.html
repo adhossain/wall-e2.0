@@ -68,6 +68,9 @@ h1,h2{margin:0;font-weight:600}
 .viewport img{width:100%;height:100%;object-fit:contain;display:block}
 .viewport .void{position:absolute;inset:0;display:grid;place-items:center;
   color:var(--muted);text-align:center;padding:20px;font-size:12px}
+/* display:grid above beats the hidden attribute; without this the empty
+   placeholder covers the video and swallows every tap on it */
+.viewport .void[hidden]{display:none}
 .overlay{position:absolute;left:0;right:0;bottom:0;display:flex;gap:12px;flex-wrap:wrap;
   padding:6px 10px;background:linear-gradient(transparent,rgba(0,0,0,.78));
   font-size:11px;letter-spacing:.08em;color:var(--phosphor)}
@@ -388,10 +391,24 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
           <button data-mode="findColor">Track colour</button>
           <button data-mode="motionGet">Watch for motion</button>
           <button data-mode="trackObject">Follow object</button>
+          <button data-mode="followDrive">Follow &amp; drive</button>
           <button data-mode="CVFL">Follow line (camera)</button>
         </div>
         <div class="row" style="margin-top:7px">
           <button class="danger" data-tap="stopCV">End autonomy</button>
+        </div>
+
+        <div id="followBox" hidden style="margin-top:9px">
+          <p class="note" style="margin-top:0">
+            Tap a person, a face or an object in the video. The robot keeps it
+            in view and follows at the distance it was when you tapped. Step
+            closer and it backs off; walk away and it follows.
+          </p>
+          <div class="grid3">
+            <button data-tap="cvDriveOn">Motors on</button>
+            <button data-tap="cvDriveOff">Look only</button>
+            <button data-tap="trackClear">Clear</button>
+          </div>
         </div>
 
         <div id="trackBox" hidden style="margin-top:9px">
@@ -889,7 +906,8 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
         headers: {"Content-Type": "application/json"},
         body: JSON.stringify({title: "trackSelect", data: {x, y}}),
       });
-      say("Tracking that object.");
+      say(document.querySelector('[data-mode="followDrive"]').classList.contains("on")
+          ? "Following that." : "Tracking that object.");
     }catch(err){ say("Could not set the target."); }
   });
 
@@ -1260,6 +1278,21 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
 
       const camera = data.camera || {};
       $("trackBox").hidden = camera.mode !== "trackObject";
+      $("followBox").hidden = camera.mode !== "followDrive";
+      if(camera.mode === "followDrive"){
+        const f = camera.follow || {};
+        let text = "tap a person, face or object";
+        if(f.kind && f.locked){
+          const dist = f.distance_m != null ? `${f.distance_m.toFixed(1)} m` : `size ${Math.round((f.rel || 0) * 100)}%`;
+          const hold = f.hold_m != null ? ` (holding ${f.hold_m.toFixed(1)} m)` : "";
+          const move = !camera.cv_drive ? "look only"
+            : (f.speed ? `${f.speed > 0 ? "forward" : "back"} ${Math.abs(f.speed)}%` : "holding");
+          text = `${f.kind} · ${dist}${hold} · ${move}`;
+        }else if(f.kind){
+          text = f.note || "searching";
+        }
+        $("behaviourDetail").textContent = text;
+      }
       if(camera.mode === "trackObject"){
         $("behaviourDetail").textContent = camera.cv_error
           ? camera.cv_error

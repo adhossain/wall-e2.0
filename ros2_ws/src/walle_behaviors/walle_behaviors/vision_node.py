@@ -13,6 +13,7 @@ Modes (the original protocol's names, so old clients keep working):
     watchDog     motion detection; events on /vision/motion
     findlineCV   follow a line on the floor, driving the car
     trackObject  CamShift on a hue histogram of a picked region
+    followDrive  tap a person, face or object; the car follows it (follow.py)
 
 Control on /vision/command (std_msgs/String):
     mode <name> | color H S V | select X Y | centre | clear
@@ -31,23 +32,29 @@ very scene being measured -- cannot make it oscillate.
 
 from __future__ import annotations
 
+import bisect
+import dataclasses
 import datetime
+import json
 import math
 import threading
 import time
 
 import numpy as np
 from rclpy.node import Node
-from sensor_msgs.msg import CompressedImage, Image
+from sensor_msgs.msg import CompressedImage, Image, JointState, LaserScan
 from std_msgs.msg import String
 
 from walle_hardware.drivers import gpio
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 
-from walle_hardware.node_util import OK, SENSOR, WARN, StatusPublisher, declare, run
+from walle_hardware.node_util import (LATCHED, OK, SENSOR, WARN, StatusPublisher, declare, run,
+                                     watch_static_yaw)
+from walle_hardware.scan_geometry import nearest_in_sector, robot_points
 from walle_interfaces.msg import DriveCommand, GimbalCommand
 
 from .filters import PID, Kalman1D
+from .follow import FollowParams, follow_command
 
 try:
     import cv2
@@ -60,10 +67,14 @@ except ImportError as exc:  # pragma: no cover
 
 FONT = 0  # cv2.FONT_HERSHEY_SIMPLEX
 LATEST = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
-MODES = ("none", "findColor", "watchDog", "findlineCV", "trackObject")
+MODES = ("none", "findColor", "watchDog", "findlineCV", "trackObject", "followDrive")
 
 DEFAULTS = {
     "image_topic": "/camera/image_raw",
+    # Decode camera_ros's JPEG rather than take raw frames: a 900 KB raw
+    # frame crossing processes arrived at ~5 fps under load, the 30 KB JPEG
+    # at the camera's full rate, and imdecode costs a few ms.
+    "use_compressed": True,
     "jpeg_topic": "/camera/image_raw/compressed",
     "jpeg_quality": 70,
     "fps_limit": 24.0,
@@ -92,6 +103,10 @@ DEFAULTS = {
     "night.off_luma": 110.0,
     "night.dwell_s": 4.0,
     "night.min_hold_s": 20.0,
+    "follow.scan_stale_s": 0.5,
+    "follow.half_res": True,               # decode at 320x240: ~3x cheaper per frame
+    "follow.lidar_half_deg": 4.0,
+    **{f"follow.{f.name}": f.default for f in dataclasses.fields(FollowParams)},
 }
 
 
@@ -138,6 +153,21 @@ class VisionNode(Node):
         self.line_color = int(self.p.line_color)
         self.cv_drive = True
         self._line_center = None
+        # followDrive
+        self.fp = FollowParams(**{f.name: getattr(self.p, f"follow_{f.name}")
+                                  for f in dataclasses.fields(FollowParams)})
+        self.follower = None
+        self._follow_subs = []
+        self._follow_speed = 0.0
+        self._follow_steer = 0.0
+        self._follow_t = time.monotonic()
+        self._follow_info: dict = {}
+        self._scan = None
+        self._joints: list[tuple[float, float, float]] = []   # (stamp s, pan, tilt) joint deg
+        self._home_pan_deg = 0.0
+        self._directions = {"pan": -1, "tilt": -1}
+        self._frame_stamp = 0.0
+        self._laser_yaw: dict[str, float] = {}
         # night vision
         self.night_auto = bool(self.p.night_auto)
         self.night_on = False
@@ -164,6 +194,9 @@ class VisionNode(Node):
         # While no mode runs this node takes no frames at all; the web bridge
         # measures the camera's JPEG stream it is already relaying.
         self.create_subscription(String, "/vision/command", self._on_command, 10)
+        self.create_subscription(String, "/gimbal/status", self._on_gimbal_status, LATCHED)
+        watch_static_yaw(self, "base_link",
+                         lambda frame, yaw: self._laser_yaw.__setitem__(frame, yaw))
         self.create_timer(0.5, self._publish_status)
         self.create_timer(0.5, self._night_tick)
         if cv2 is None:
@@ -193,6 +226,10 @@ class VisionNode(Node):
                 with self._lock:
                     self._track_window = self._track_hist = self._track_pending = None
                     self.track_locked = False
+                    if self.follower is not None:
+                        self.follower.clear()
+                if self.mode == "followDrive":
+                    self._drive(0.0, 0.0, "follow")
             elif word == "follow" and args:
                 self.track_follow = args[0] == "on"
             elif word == "drive" and args:
@@ -213,7 +250,10 @@ class VisionNode(Node):
 
     def _update_subscription(self) -> None:
         needed = self.mode != "none" or self._lamp is not None   # night auto meters luma
-        if needed and self.raw_sub is None:
+        if needed and self.raw_sub is None and self.p.use_compressed:
+            self.raw_sub = self.create_subscription(CompressedImage, self.p.jpeg_topic,
+                                                    self._on_image, LATEST)
+        elif needed and self.raw_sub is None:
             self.raw_sub = self.create_subscription(Image, self.p.image_topic,
                                                     self._on_image, LATEST)
         elif not needed and self.raw_sub is not None:
@@ -228,7 +268,7 @@ class VisionNode(Node):
         with self._lock:
             if mode == self.mode:
                 return
-            leaving_line = self.mode == "findlineCV"
+            leaving_line = self.mode in ("findlineCV", "followDrive")
             self.mode = mode
             self._average = self._box = self._motion_box = self._line_center = None
             self._track_pending = None
@@ -237,6 +277,7 @@ class VisionNode(Node):
             self._tilt_pid.reset()
         if leaving_line or mode == "none":
             self._drive(0.0, 0.0)
+        self._set_follow(mode == "followDrive")
         self._update_subscription()
         if mode == "findlineCV":
             self.gimbal_pub.publish(GimbalCommand(mode=GimbalCommand.MOVE, pan=math.nan,
@@ -245,6 +286,11 @@ class VisionNode(Node):
 
     def select_target(self, nx: float, ny: float) -> None:
         """Normalised 0-1 coordinates, so the browser needs no resolution."""
+        if self.mode == "followDrive" and self.follower is not None:
+            self.follower.select(nx, ny)
+            self._track_pan.reset()
+            self._track_tilt.reset()
+            return
         with self._lock:
             self._track_pending = (max(0.0, min(1.0, nx)), max(0.0, min(1.0, ny)))
             self.track_locked = False
@@ -252,15 +298,15 @@ class VisionNode(Node):
             self._track_pan.reset()
             self._track_tilt.reset()
 
-    def _drive(self, speed: float, steer: float) -> None:
-        self.drive_pub.publish(DriveCommand(speed=float(speed), steer=float(steer), source="line"))
+    def _drive(self, speed: float, steer: float, source: str = "line") -> None:
+        self.drive_pub.publish(DriveCommand(speed=float(speed), steer=float(steer), source=source))
 
     def _gimbal(self, pan: float, tilt: float, speed: float) -> None:
         self.gimbal_pub.publish(GimbalCommand(mode=GimbalCommand.RELATIVE, pan=float(pan),
                                               tilt=float(tilt), speed=float(speed)))
 
     # -- frames --------------------------------------------------------------
-    def _on_image(self, msg: Image) -> None:
+    def _on_image(self, msg) -> None:
         if self.bridge is None:
             return
         now = time.monotonic()
@@ -269,11 +315,20 @@ class VisionNode(Node):
         if now - self._last_publish < 1.0 / max(1.0, self.p.fps_limit):
             return
         try:
-            frame = self.bridge.imgmsg_to_cv2(msg, "bgr8")
+            if isinstance(msg, CompressedImage):
+                flag = (cv2.IMREAD_REDUCED_COLOR_2
+                        if self.mode == "followDrive" and self.p.follow_half_res
+                        else cv2.IMREAD_COLOR)
+                frame = cv2.imdecode(np.frombuffer(msg.data, np.uint8), flag)
+                if frame is None:
+                    raise ValueError("undecodable JPEG")
+            else:
+                frame = self.bridge.imgmsg_to_cv2(msg, "bgr8")
         except Exception as exc:
             self.cv_error = f"cannot convert {msg.encoding} frames: {exc}"
             return
         self.frames += 1
+        self._frame_stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
         if self.frames % 8 == 0:
             # Cheap light meter on a subsampled frame; drives night vision.
             self.luma = float(frame[::8, ::8].mean())
@@ -307,6 +362,8 @@ class VisionNode(Node):
             return self._find_line(frame)
         if mode == "trackObject":
             return self._track_object(frame)
+        if mode == "followDrive":
+            return self._follow_drive(frame)
         return frame
 
     # findColor ---------------------------------------------------------------
@@ -328,7 +385,7 @@ class VisionNode(Node):
         error_x = width / 2 - self._kalman_x.update(x)
         error_y = height / 2 - self._kalman_y.update(y)
         pan = self._pan_pid.update(error_x) * 0.1 if abs(error_x) > 18 else 0.0
-        tilt = -self._tilt_pid.update(error_y) * 0.1 if abs(error_y) > 18 else 0.0
+        tilt = self._tilt_pid.update(error_y) * 0.1 if abs(error_y) > 18 else 0.0   # + = look up
         if pan or tilt:
             self._gimbal(pan, tilt, 90.0)
 
@@ -451,7 +508,7 @@ class VisionNode(Node):
                 error_y = height / 2 - (y + h / 2)
                 dead = self.p.track_deadzone_px
                 pan = self._track_pan.update(error_x) * 0.12 if abs(error_x) > dead else 0.0
-                tilt = -self._track_tilt.update(error_y) * 0.12 if abs(error_y) > dead else 0.0
+                tilt = self._track_tilt.update(error_y) * 0.12 if abs(error_y) > dead else 0.0
                 if pan or tilt:
                     self._gimbal(pan, tilt, 140.0)
             cv2.polylines(frame, [cv2.boxPoints(rotated).astype(int)], True, (0, 255, 128), 2)
@@ -464,6 +521,164 @@ class VisionNode(Node):
         self.track_locked = False
         cv2.putText(frame, "searching..." if self._track_lost <= self.p.track_lost_frames
                     else "target lost", (12, 26), FONT, 0.6, (0, 140, 255), 1, cv2.LINE_AA)
+        return frame
+
+    # followDrive -------------------------------------------------------------
+    def _set_follow(self, on: bool) -> None:
+        """Lidar and gimbal angle only while following; the detectors load once."""
+        if on and not self._follow_subs:
+            if self.follower is None and cv2 is not None:
+                from .follow import Follower
+                self.follower = Follower(self.fp)
+            self._follow_speed = 0.0
+            self._follow_info = {}
+            self._follow_subs = [
+                self.create_subscription(LaserScan, "/scan",
+                                         lambda m: setattr(self, "_scan", (m, time.monotonic())),
+                                         SENSOR),
+                self.create_subscription(JointState, "/joint_states", self._on_joints, 10),
+            ]
+        elif not on and self._follow_subs:
+            for sub in self._follow_subs:
+                self.destroy_subscription(sub)
+            self._follow_subs = []
+            self._scan = None
+            if self.follower is not None:
+                self.follower.clear()
+
+    def _on_joints(self, msg: JointState) -> None:
+        if "pan_joint" not in msg.name or "tilt_joint" not in msg.name:
+            return
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        self._joints.append((stamp,
+                             math.degrees(msg.position[msg.name.index("pan_joint")]),
+                             math.degrees(msg.position[msg.name.index("tilt_joint")])))
+        del self._joints[:-60]
+
+    def _joints_at(self, stamp: float) -> tuple[float, float] | None:
+        """Gimbal (pan, tilt) joint angles when the frame was captured. Frames
+        reach this node a few hundred ms late; aiming from the gimbal's angle
+        now would chase where the target was, not where it is."""
+        if not self._joints:
+            return None
+        i = bisect.bisect_right([j[0] for j in self._joints], stamp) - 1
+        _, pan, tilt = self._joints[max(0, i)]
+        return pan, tilt
+
+    def _on_gimbal_status(self, msg: String) -> None:
+        try:
+            home = json.loads(msg.data).get("home_joint_deg", {})
+        except ValueError:
+            return
+        if "pan" in home:
+            self._home_pan_deg = float(home["pan"])
+        try:
+            self._directions.update(json.loads(msg.data).get("directions", {}))
+        except (ValueError, AttributeError):
+            pass
+
+    def _pan_offset(self, joints) -> float:
+        """Where the camera pointed, deg off straight ahead, + = left."""
+        return 0.0 if joints is None else joints[0] - self._home_pan_deg
+
+    def _lidar_at(self, bearing: float) -> float | None:
+        if self._scan is None or time.monotonic() - self._scan[1] > self.p.follow_scan_stale_s:
+            return None
+        scan = self._scan[0]
+        yaw = self._laser_yaw.get(scan.header.frame_id)
+        if yaw is None:
+            return None
+        return nearest_in_sector(robot_points(scan, yaw), bearing, self.p.follow_lidar_half_deg)
+
+    def _follow_drive(self, frame):
+        follower = self.follower
+        if follower is None:
+            return frame
+        now = time.monotonic()
+        height, width = frame.shape[:2]
+        joints = self._joints_at(self._frame_stamp)
+        pan_offset = self._pan_offset(joints)
+        follower.update(frame, now,
+                        lambda: self._lidar_at(follower.bearing(width, pan_offset)))
+
+        target, steer, info = 0.0, self._follow_steer, {}
+        if follower.locked and follower.box is not None:
+            x, y, w, h = follower.box
+            # Turn a fixed fraction of the angle error each frame: converges in
+            # a few frames and stays stable with the servo lagging the camera.
+            deg_per_px = self.fp.hfov_deg / width
+            off_x = (width / 2 - (x + w / 2)) * deg_per_px
+            off_y = (height / 2 - (y + h / 2)) * deg_per_px
+            dead, gain = self.fp.gimbal_deadzone_deg, self.fp.gimbal_gain
+            # Absolute aim from the capture-time angle: a stale frame asks for
+            # the same place again rather than adding another step on top.
+            if joints is not None and (abs(off_x) > dead or abs(off_y) > dead):
+                cap = self.fp.gimbal_step_max_deg
+                step_x = max(-cap, min(cap, gain * off_x))
+                step_y = max(-cap, min(cap, gain * off_y))
+                pan = (90.0 + (joints[0] + step_x) / -self._directions["pan"]
+                       if abs(off_x) > dead else math.nan)
+                # Measured: a higher tilt angle looks UP on this mount (the
+                # camera is inverted and its image rotated 180 deg).
+                tilt = (90.0 + (joints[1] + step_y) / -self._directions["tilt"]
+                        if abs(off_y) > dead else math.nan)
+                self.gimbal_pub.publish(GimbalCommand(mode=GimbalCommand.MOVE, pan=pan, tilt=tilt,
+                                                      speed=self.fp.gimbal_speed_dps))
+            bearing = follower.bearing(width, pan_offset)
+            rel, source, distance = follower.size_rel(), "size", None
+            if follower.ref_dist:
+                estimate = follower.ref_dist * (1.0 + rel)
+                measured = self._lidar_at(bearing)
+                if measured is not None and abs(measured - estimate) <= self.fp.lidar_agree * estimate:
+                    rel, source, distance = measured / follower.ref_dist - 1.0, "lidar", measured
+                else:
+                    distance = estimate
+            target, steer = follow_command(rel, bearing, self.fp)
+            info = {"bearing": round(bearing, 1), "rel": round(rel, 2), "source": source,
+                    "distance_m": None if distance is None else round(distance, 2),
+                    "hold_m": None if not follower.ref_dist else round(follower.ref_dist, 2)}
+
+        # Ease up to speed, but slow down and stop at once.
+        dt, self._follow_t = now - self._follow_t, now
+        current = self._follow_speed
+        if current and target and (current > 0) != (target > 0):
+            current = 0.0
+        if abs(target) <= abs(current):
+            current = target
+        else:
+            current += math.copysign(min(abs(target) - abs(current), self.fp.accel * dt), target)
+        self._follow_speed, self._follow_steer = current, steer
+        speed = current if self.cv_drive else 0.0
+        self._drive(speed, steer, "follow")
+        info.update({"kind": follower.kind, "locked": follower.locked, "note": follower.note,
+                     "speed": round(speed, 1), "steer": round(steer, 2)})
+        self._follow_info = info
+        return self._draw_follow(frame, follower, info)
+
+    def _draw_follow(self, frame, follower, info: dict):
+        green, amber, white = (0, 255, 128), (0, 160, 255), (255, 255, 255)
+        k = frame.shape[1] / 640.0           # fonts are sized for 640 px
+        top = (int(12 * k), int(26 * k))
+
+        def text(s, xy, scale, colour):
+            cv2.putText(frame, s, xy, FONT, scale * k, colour, 1, cv2.LINE_AA)
+
+        if not follower.active:
+            text("tap a person, face or object to follow", top, 0.8, white)
+            return frame
+        if follower.locked and follower.box is not None:
+            x, y, w, h = (int(v) for v in follower.box)
+            cv2.rectangle(frame, (x, y), (x + w, y + h), green, 2)
+            distance = info.get("distance_m")
+            label = follower.kind + (f"  {distance:.1f} m ({info['source']})" if distance
+                                     else f"  size {info.get('rel', 0):+.0%}")
+            text(label, (x, max(int(16 * k), y - 4)), 0.75, green)
+            motion = "look only" if not self.cv_drive else (
+                "holding" if not info["speed"] else
+                f"{'forward' if info['speed'] > 0 else 'back'} {abs(info['speed']):.0f}%")
+            text(f"following  {motion}", top, 0.9, green)
+        else:
+            text(follower.note or "searching", top, 0.9, amber)
         return frame
 
     # findlineCV --------------------------------------------------------------
@@ -585,7 +800,8 @@ class VisionNode(Node):
         processing = self.raw_sub is not None
         camera_up = self.count_publishers(self.p.jpeg_topic) > 0
         fresh = (time.monotonic() - self._last_frame < self.p.stale_s) if processing else camera_up
-        error = IMPORT_ERROR or ("" if fresh else f"no frames on {self.p.image_topic}")
+        topic = self.p.jpeg_topic if self.p.use_compressed else self.p.image_topic
+        error = IMPORT_ERROR or ("" if fresh else f"no frames on {topic}")
         status = {
             "camera": {
                 "available": fresh and not IMPORT_ERROR,
@@ -601,6 +817,7 @@ class VisionNode(Node):
                 "cv_drive": self.cv_drive,
                 "luma": None if self.luma is None else round(self.luma, 1),
                 "track_locked": self.track_locked, "track_follow": self.track_follow,
+                "follow": self._follow_info if self.mode == "followDrive" else {},
                 "cv_error": self.cv_error,
             },
             "night": {"available": self._lamp is not None, "on": self.night_on,

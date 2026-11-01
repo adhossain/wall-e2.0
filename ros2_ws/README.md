@@ -141,6 +141,36 @@ The governor switch needs `/etc/tmpfiles.d/walle-cpufreq.conf`
 (installed by `setup_pi.sh`); without it sleep still works and the console
 says the governor was left alone.
 
+## Follow & drive
+
+**Autonomy → Follow & drive**, then tap something in the video. Where the
+tap lands decides what is followed: inside a detected face it is a face,
+inside a detected person a person, anywhere else a plain object. The
+gimbal keeps it centred; the car steers toward where the camera points and
+drives to hold the distance it was at when tapped -- walk away and it
+follows, step closer and it backs off (reverse uses the opposite lock so
+the nose swings toward you). **Look only** tracks without driving;
+**Clear** drops the target.
+
+How it works (`walle_behaviors/follow.py`, run by the vision node):
+
+- Tracking is grayscale KCF on a frame shrunk until the target is ~64 px
+  (~20 ms). CSRT costs ~200 ms a frame on this Pi.
+- Distance: the face detector, the people detector or a template match
+  re-measures the target's size every 0.3-1 s. For people and faces the
+  lidar at the target's bearing is used instead when it agrees with the
+  size estimate (it scans at leg height).
+- A colour histogram taken at the tap rejects tracker drift and picks the
+  right person when re-acquiring. Lost: the car stops at once and the
+  whole frame is searched every 0.5 s.
+- The gimbal aims from its angle *when the frame was captured* (frames
+  arrive ~150-400 ms late), so stale frames cannot wind it up.
+- Every drive command goes through the base node: cliff, sonar, lidar and
+  stall guards all still apply.
+
+Tunables are `vision.follow.*` in `walle.yaml`. `hfov_deg: 145` is the
+measured field of view of the wide IR lens (~4.4 px/deg at 640 px).
+
 ## Calibration: redo everything positional
 
 In this order, with the stack running:
@@ -200,4 +230,5 @@ Restart after each saved value: `sudo systemctl restart walle`.
 
 ```bash
 python3 -m pytest src/walle_hardware/test      # steering, guards, encoders, IR, lidar parser, ...
+python3 -m pytest src/walle_behaviors/test     # follow & drive: control maths, tracking
 ```

@@ -241,6 +241,14 @@ vision:
     fps_limit: 24.0
     night:
       enabled: false               # needs IR LEDs behind a transistor on GPIO25
+    follow:                        # Follow & drive (README: "Follow & drive")
+      hfov_deg: 145.0              # MEASURED: wide IR lens, ~4.4 px/deg at 640 px
+      max_speed: 55.0              # forward, %
+      reverse: true                # back off when the target comes closer
+      reverse_max: 30.0
+      deadzone: 0.12               # +-12 % of the picked distance: hold still
+      gain: 120.0                  # speed % per unit of distance error
+      full_lock_bearing_deg: 35.0  # target this far off-axis = full lock
 
 camera:
   ros__parameters:

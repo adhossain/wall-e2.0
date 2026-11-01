@@ -553,7 +553,8 @@ class Bridge(Node):
             return {"status": "ok", "title": "findColorSet"}
         if title == "trackSelect" and isinstance(data, dict):
             self.behaviour("none")
-            self.vision("mode trackObject")
+            if self.mode() != "followDrive":
+                self.vision("mode trackObject")
             self.vision(f"select {float(data.get('x', 0.5))} {float(data.get('y', 0.5))}")
             return {"status": "ok"}
         if title == "servo" and isinstance(data, dict):
@@ -1104,6 +1105,7 @@ EXACT = {
     "motionGet": _cv_mode("watchDog"),
     "CVFL": _cv_mode("findlineCV"),
     "trackObject": _cv_mode("trackObject"),
+    "followDrive": _cv_mode("followDrive"),
     "trackClear": lambda b: b.vision("clear"),
     "trackCentre": _track_centre,
     "trackCenter": _track_centre,

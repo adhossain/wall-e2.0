@@ -1,0 +1,364 @@
+"""
+Follow and drive: tap a person, a face or any object in the video and the
+car follows it at the distance it was when picked, the way a drone's
+follow-me does. The gimbal keeps the target centred; the car steers toward
+where the camera points and drives to hold the distance.
+
+What gets tracked depends on where the tap lands: inside a detected face it
+is a face, inside a detected person a person, anywhere else a plain object
+(a box around the tap).
+
+Costs are what shaped this on a Pi 4. CSRT takes ~200 ms a frame here, so
+the frame-to-frame tracker is grayscale KCF on a frame shrunk until the
+target is ~64 px (~20 ms). KCF does not follow scale, so distance comes
+from a periodic re-measure instead -- the face detector, the people
+detector or a template match around the target -- and, for people, from
+the lidar at the target's bearing (it scans at leg height). A colour
+histogram taken at the tap catches the tracker drifting onto background
+and picks the right person when re-acquiring among several.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+
+HAAR = "/usr/share/opencv4/haarcascades/"
+DETECT_WIDTH = 320          # full-frame detection runs at this width
+TRACK_SIZE = 64.0           # target's long side, in tracker pixels
+
+
+@dataclass
+class FollowParams:
+    hfov_deg: float = 145.0             # wide IR lens: measured ~4.4 px/deg at 640 px
+    gimbal_gain: float = 0.8            # fraction of the angle error to aim through
+    gimbal_deadzone_deg: float = 2.0
+    # The frame-to-frame tracker loses a target that jumps more than ~half
+    # its box between frames; 60 deg/s is ~11 px per frame at 12 fps.
+    gimbal_speed_dps: float = 60.0
+    gimbal_step_max_deg: float = 20.0
+    full_lock_bearing_deg: float = 35.0
+    gain: float = 120.0                 # speed % per unit of relative distance error
+    deadzone: float = 0.12              # +-12 % of the picked distance: hold still
+    max_speed: float = 55.0
+    reverse: bool = True
+    reverse_max: float = 30.0
+    accel: float = 80.0                 # speed % per second, speeding up only
+    match_max: float = 0.6              # Bhattacharyya distance; above = not the target
+    lidar_agree: float = 0.35           # lidar must agree with the size estimate this well
+    lidar_min_m: float = 0.25
+    lidar_max_m: float = 4.0
+    object_box_fraction: float = 0.22
+
+
+def follow_command(rel: float, bearing_deg: float, p: FollowParams) -> tuple[float, float]:
+    """(speed %, steer fraction) from the relative distance error (+ = too
+    far) and the target bearing (+ = left). Reversing needs opposite lock
+    to swing the nose toward the target."""
+    speed = 0.0
+    if abs(rel) > p.deadzone:
+        speed = p.gain * (rel - math.copysign(p.deadzone, rel))
+        speed = max(-p.reverse_max if p.reverse else 0.0, min(p.max_speed, speed))
+    steer = max(-1.0, min(1.0, bearing_deg / p.full_lock_bearing_deg))
+    if speed < 0:
+        steer = -steer
+    return speed, steer
+
+
+def _clip_box(box, width: int, height: int):
+    x, y, w, h = box
+    x = max(0.0, min(width - 2.0, x))
+    y = max(0.0, min(height - 2.0, y))
+    return x, y, max(2.0, min(w, width - x)), max(2.0, min(h, height - y))
+
+
+def _expand(box, factor: float, width: int, height: int):
+    x, y, w, h = box
+    cx, cy = x + w / 2, y + h / 2
+    return _clip_box((cx - w * factor / 2, cy - h * factor / 2, w * factor, h * factor),
+                     width, height)
+
+
+def _contains(box, px: float, py: float, margin: float = 1.0) -> bool:
+    x, y, w, h = _expand(box, margin, 10 ** 6, 10 ** 6) if margin != 1.0 else box
+    return x <= px <= x + w and y <= py <= y + h
+
+
+def _hist(frame, box):
+    x, y, w, h = (int(v) for v in box)
+    roi = frame[y:y + h, x:x + w]
+    if roi.size == 0:
+        return None
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, np.array((0, 40, 30)), np.array((180, 255, 255)))
+    hist = cv2.calcHist([hsv], [0, 1], mask, [24, 16], [0, 180, 0, 256])
+    if float(hist.sum()) < 20:          # grey or dark: fall back to brightness
+        hist = cv2.calcHist([hsv], [2], None, [32], [0, 256])
+    cv2.normalize(hist, hist, 1.0, 0.0, cv2.NORM_L1)
+    return hist
+
+
+def _kcf():
+    params = cv2.TrackerKCF_Params()
+    params.desc_pca = cv2.TrackerKCF_GRAY
+    params.desc_npca = cv2.TrackerKCF_GRAY
+    params.compress_feature = False
+    params.compressed_size = 1
+    return cv2.TrackerKCF_create(params)
+
+
+class Follower:
+    """Tracks one tapped target. All boxes are (x, y, w, h) in full-frame pixels."""
+
+    REFINE_S = {"face": 0.3, "person": 1.0, "object": 0.5}
+
+    def __init__(self, params: FollowParams) -> None:
+        self.p = params
+        self.faces = cv2.CascadeClassifier(HAAR + "haarcascade_frontalface_default.xml")
+        self.profiles = cv2.CascadeClassifier(HAAR + "haarcascade_profileface.xml")
+        self.uppers = cv2.CascadeClassifier(HAAR + "haarcascade_upperbody.xml")
+        self.hog = cv2.HOGDescriptor()
+        self.hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
+        self.pending: tuple[float, float] | None = None
+        self.clear()
+
+    # -- selection -----------------------------------------------------------
+    def select(self, nx: float, ny: float) -> None:
+        self.pending = (max(0.0, min(1.0, nx)), max(0.0, min(1.0, ny)))
+
+    def clear(self) -> None:
+        self.kind = ""
+        self.box = None
+        self.locked = False
+        self.tracker = None
+        self.scale = 1.0
+        self.hist = None
+        self.template = None
+        self.ref_size = 0.0
+        self.size = 0.0
+        self.ref_dist: float | None = None
+        self.lost_since: float | None = None
+        self._next_refine = 0.0
+        self._next_search = 0.0
+        self._mismatches = 0
+        self.note = ""
+
+    @property
+    def active(self) -> bool:
+        return self.hist is not None
+
+    # -- per frame -----------------------------------------------------------
+    def update(self, frame, now: float, lidar_now) -> None:
+        """lidar_now() -> metres at the target's bearing or None; read once at
+        the pick as the distance to hold."""
+        height, width = frame.shape[:2]
+        if self.pending is not None:
+            nx, ny = self.pending
+            self.pending = None
+            self._pick(frame, nx * width, ny * height, now)
+            if self.active and self.kind in ("face", "person"):
+                d = lidar_now()
+                if d is not None and self.p.lidar_min_m <= d <= self.p.lidar_max_m:
+                    self.ref_dist = d
+        if not self.active:
+            return
+        if self.locked:
+            ok, box = self.tracker.update(self._small(frame))
+            if ok:
+                s = self.scale
+                self.box = _clip_box((box[0] / s, box[1] / s, box[2] / s, box[3] / s),
+                                     width, height)
+            if not ok or now >= self._next_refine:
+                self._refine(frame, now, tracker_ok=ok)
+        elif now >= self._next_search:
+            self._next_search = now + 0.5
+            self._search(frame, now)
+
+    def bearing(self, width: int, pan_offset_deg: float) -> float:
+        """Robot bearing of the target, + = left, given where the gimbal points."""
+        if self.box is None:
+            return pan_offset_deg
+        cx = self.box[0] + self.box[2] / 2
+        return pan_offset_deg + (0.5 - cx / width) * self.p.hfov_deg
+
+    def size_rel(self) -> float:
+        """Relative distance error from apparent size: + = farther than picked."""
+        if not self.ref_size or not self.size:
+            return 0.0
+        return self.ref_size / self.size - 1.0
+
+    # -- internals -----------------------------------------------------------
+    def _small(self, frame):
+        return cv2.resize(frame, None, fx=self.scale, fy=self.scale, interpolation=cv2.INTER_AREA)
+
+    def _start(self, frame, box, now: float, measure: float | None = None) -> None:
+        height, width = frame.shape[:2]
+        box = _clip_box(box, width, height)
+        self.box = box
+        self.scale = min(1.0, TRACK_SIZE / max(box[2], box[3]))
+        s = self.scale
+        self.tracker = _kcf()
+        self.tracker.init(self._small(frame), tuple(int(round(v * s)) for v in box))
+        if measure is not None:
+            self.size = measure
+        self.locked = True
+        self.lost_since = None
+        self._mismatches = 0
+        self._next_refine = now + self.REFINE_S[self.kind]
+
+    def _pick(self, frame, px: float, py: float, now: float) -> None:
+        self.clear()
+        height, width = frame.shape[:2]
+        faces = self._detect_faces(frame)
+        hit = [b for b in faces if _contains(b, px, py, 1.4)]
+        if hit:
+            kind, box = "face", min(hit, key=lambda b: b[2] * b[3])
+        else:
+            people = self._detect_people(frame)
+            hit = [b for b in people if _contains(b, px, py)]
+            if hit:
+                kind, box = "person", min(hit, key=lambda b: b[2] * b[3])
+            else:
+                half = min(width, height) * self.p.object_box_fraction / 2
+                kind, box = "object", (px - half, py - half, 2 * half, 2 * half)
+        box = _clip_box(box, width, height)
+        self.kind = kind
+        self.hist = _hist(frame, box)
+        if self.hist is None:
+            self.clear()
+            return
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        x, y, w, h = (int(v) for v in box)
+        self.template = gray[y:y + h, x:x + w].copy()
+        self.ref_size = self.size = float(box[3])
+        self._start(frame, box, now)
+        self.note = f"locked on a {kind}"
+
+    def _refine(self, frame, now: float, tracker_ok: bool) -> None:
+        """Re-measure size and check it is still the target."""
+        self._next_refine = now + self.REFINE_S[self.kind]
+        height, width = frame.shape[:2]
+        found = self._measure(frame, _expand(self.box, 2.0, width, height)) if self.box else None
+        if found is not None:
+            box, size = found
+            self.size = 0.6 * self.size + 0.4 * size if self.size else size
+            x, y, w, h = self.box
+            moved = math.hypot(box[0] + box[2] / 2 - (x + w / 2), box[1] + box[3] / 2 - (y + h / 2))
+            if not tracker_ok or moved > 0.3 * w or abs(box[3] / h - 1.0) > 0.2:
+                self._start(frame, box, now)
+            self._mismatches = 0
+            return
+        hist = _hist(frame, self.box)
+        mismatch = hist is None or cv2.compareHist(self.hist, hist,
+                                                   cv2.HISTCMP_BHATTACHARYYA) > self.p.match_max
+        self._mismatches = self._mismatches + 1 if mismatch else 0
+        if not tracker_ok or self._mismatches >= 2:
+            self.locked = False
+            self.lost_since = now
+            self._next_search = now
+            self.note = f"{self.kind} lost -- searching"
+
+    def _measure(self, frame, roi):
+        """(box, size) of the target inside roi by its own kind's detector."""
+        if self.kind == "face":
+            candidates = self._detect_faces(frame, roi)
+        elif self.kind == "person":
+            candidates = self._detect_people(frame, roi)
+        else:
+            candidates = self._match_template(frame, roi)
+        if not candidates:
+            return None
+        cx, cy = self.box[0] + self.box[2] / 2, self.box[1] + self.box[3] / 2
+        good = [b for b in candidates if self._matches(frame, b)]
+        if not good:
+            return None
+        box = min(good, key=lambda b: math.hypot(b[0] + b[2] / 2 - cx, b[1] + b[3] / 2 - cy))
+        return box, float(box[3])
+
+    def _search(self, frame, now: float) -> None:
+        if self.kind == "face":
+            candidates = self._detect_faces(frame)
+        elif self.kind == "person":
+            candidates = self._detect_people(frame)
+        else:
+            candidates = self._match_template(frame, None)
+        scored = []
+        for box in candidates:
+            hist = _hist(frame, box)
+            if hist is not None:
+                distance = cv2.compareHist(self.hist, hist, cv2.HISTCMP_BHATTACHARYYA)
+                if distance <= self.p.match_max:
+                    scored.append((distance, box))
+        if scored:
+            box = min(scored, key=lambda item: item[0])[1]
+            self._start(frame, box, now, measure=float(box[3]))
+            self.note = f"{self.kind} found again"
+
+    def _matches(self, frame, box) -> bool:
+        hist = _hist(frame, box)
+        return hist is not None and cv2.compareHist(
+            self.hist, hist, cv2.HISTCMP_BHATTACHARYYA) <= self.p.match_max
+
+    # -- detectors -------------------------------------------------------------
+    def _region(self, frame, roi, width_px: int):
+        """Crop (roi or whole frame) and shrink to width_px; returns image, scale, offset."""
+        height, width = frame.shape[:2]
+        x, y, w, h = (int(v) for v in (roi or (0, 0, width, height)))
+        crop = frame[y:y + h, x:x + w]
+        s = min(1.0, width_px / max(1, w))
+        if s < 1.0:
+            crop = cv2.resize(crop, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
+        return crop, s, x, y
+
+    @staticmethod
+    def _back(boxes, s: float, ox: int, oy: int) -> list:
+        return [(ox + bx / s, oy + by / s, bw / s, bh / s) for bx, by, bw, bh in boxes]
+
+    def _detect_faces(self, frame, roi=None) -> list:
+        crop, s, ox, oy = self._region(frame, roi, DETECT_WIDTH if roi is None else 160)
+        gray = cv2.equalizeHist(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY))
+        found = list(self.faces.detectMultiScale(gray, 1.15, 4, minSize=(18, 18)))
+        if not found:
+            found = list(self.profiles.detectMultiScale(gray, 1.15, 4, minSize=(18, 18)))
+        return self._back(found, s, ox, oy)
+
+    def _detect_people(self, frame, roi=None) -> list:
+        crop, s, ox, oy = self._region(frame, roi, DETECT_WIDTH if roi is None else 200)
+        found = []
+        if crop.shape[0] >= 128 and crop.shape[1] >= 64:
+            rects, _ = self.hog.detectMultiScale(crop, winStride=(8, 8), padding=(8, 8),
+                                                 scale=1.06)
+            found = list(rects)
+        if not found:
+            gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+            found = list(self.uppers.detectMultiScale(gray, 1.1, 3, minSize=(40, 40)))
+        return self._back(found, s, ox, oy)
+
+    def _match_template(self, frame, roi) -> list:
+        if self.template is None or self.template.size == 0:
+            return []
+        height, width = frame.shape[:2]
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        x0, y0, w0, h0 = (int(v) for v in (roi or (0, 0, width, height)))
+        area = gray[y0:y0 + h0, x0:x0 + w0]
+        # Work at half size: plenty for a match, a quarter of the cost.
+        area = cv2.resize(area, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+        base = self.size / self.ref_size if self.ref_size and self.size else 1.0
+        best = None
+        for factor in (base * 0.85, base, base * 1.18):
+            t = cv2.resize(self.template, None, fx=0.5 * factor, fy=0.5 * factor,
+                           interpolation=cv2.INTER_AREA)
+            if t.shape[0] < 8 or t.shape[1] < 8 or t.shape[0] >= area.shape[0] \
+                    or t.shape[1] >= area.shape[1]:
+                continue
+            result = cv2.matchTemplate(area, t, cv2.TM_CCOEFF_NORMED)
+            _, score, _, loc = cv2.minMaxLoc(result)
+            if best is None or score > best[0]:
+                best = (score, loc, t.shape)
+        if best is None or best[0] < 0.55:
+            return []
+        _, (lx, ly), (th, tw) = best
+        return [(x0 + lx * 2.0, y0 + ly * 2.0, tw * 2.0, th * 2.0)]

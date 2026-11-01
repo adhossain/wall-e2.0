@@ -1,0 +1,62 @@
+import cv2
+import numpy as np
+
+from walle_behaviors.follow import Follower, FollowParams, follow_command
+
+P = FollowParams()
+
+
+def test_holds_still_inside_deadzone():
+    assert follow_command(0.05, 0.0, P)[0] == 0.0
+    assert follow_command(-0.1, 0.0, P)[0] == 0.0
+
+
+def test_drives_toward_a_target_that_moved_away():
+    speed, steer = follow_command(0.5, 0.0, P)
+    assert 0 < speed <= P.max_speed
+    assert steer == 0.0
+
+
+def test_speed_is_capped():
+    assert follow_command(5.0, 0.0, P)[0] == P.max_speed
+    assert follow_command(-5.0, 0.0, P)[0] == -P.reverse_max
+
+
+def test_no_reverse_when_disabled():
+    p = FollowParams(reverse=False)
+    assert follow_command(-0.8, 0.0, p)[0] == 0.0
+
+
+def test_steers_toward_bearing_and_saturates():
+    _, steer = follow_command(0.5, 10.0, P)
+    assert 0 < steer < 1
+    assert follow_command(0.5, 90.0, P)[1] == 1.0
+    assert follow_command(0.5, -90.0, P)[1] == -1.0
+
+
+def test_reversing_uses_opposite_lock():
+    speed, steer = follow_command(-0.8, 20.0, P)
+    assert speed < 0 and steer < 0
+
+
+def _scene(shift: int):
+    frame = np.full((480, 640, 3), 90, np.uint8)
+    cv2.rectangle(frame, (0, 300), (640, 480), (60, 120, 60), -1)
+    x = 260 + shift
+    cv2.rectangle(frame, (x, 180), (x + 80, 300), (30, 30, 220), -1)
+    cv2.circle(frame, (x + 40, 240), 18, (240, 220, 20), -1)
+    return frame
+
+
+def test_object_tracking_follows_a_moving_target():
+    follower = Follower(P)
+    follower.select(300 / 640, 240 / 480)
+    t = 0.0
+    for shift in range(0, 60, 4):
+        follower.update(_scene(shift), t, lambda: None)
+        t += 0.05
+    assert follower.kind == "object"
+    assert follower.locked
+    cx = follower.box[0] + follower.box[2] / 2
+    assert abs(cx - (300 + 56)) < 25
+    assert follower.bearing(640, 0.0) < 0          # right of centre

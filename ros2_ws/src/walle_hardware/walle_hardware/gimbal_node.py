@@ -316,6 +316,11 @@ class GimbalNode(Node):
             "servos": {a.name: round(a.angle, 1) for a in self.axes.values()},
             "servo_home": {str(a.channel): round(a.home, 1) for a in self.axes.values()},
             "channels": {a.name: a.channel for a in self.axes.values()},
+            # Home as a /joint_states angle (deg, + = left / down): subtract it
+            # from pan_joint to get the camera's bearing off straight ahead.
+            "home_joint_deg": {a.name: round((a.home - 90.0) * -a.direction, 2)
+                               for a in self.axes.values()},
+            "directions": {a.name: a.direction for a in self.axes.values()},
             "limits": self.limits(),
         }
         self.status.publish(status, OK if self.pwm else ERROR, self.error or "ok")
