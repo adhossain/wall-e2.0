@@ -120,7 +120,13 @@ DEFAULTS = {
     "collision.front_sonar_setback_cm": 0.0,
     "collision.rear_sonar_setback_cm": 0.0,
     "lidar_guard.enabled": True,
-    "lidar_guard.half_width_deg": 25.0,
+    # The body swept along its path (straight or the steering arc), in
+    # base_link: the lidar's x and the body's half width. Ends come from the
+    # overhangs below (lidar centre to front-most / rear-most point).
+    "lidar_guard.lidar_x_m": 0.115,
+    "lidar_guard.body_half_width_m": 0.08,
+    "lidar_guard.side_margin_m": 0.03,
+    "lidar_guard.lookahead_m": 0.5,
     "lidar_guard.front_overhang_m": 0.14,
     "lidar_guard.rear_overhang_m": 0.16,
     "lidar_guard.stale_s": 0.5,
@@ -588,16 +594,17 @@ class BaseNode(Node):
         msg, received = self.scan
         if time.monotonic() - received > self.p.lidar_guard_stale_s:
             return None
-        stop_m = (self.p.collision_min_cm + self._stopping_cm(speed)) / 100.0
-        half = guards.sector_half_width(self.p.lidar_guard_half_width_deg, self.angle,
-                                        self.p.wheelbase_m, stop_m)
-        points = scan_geometry.robot_points(msg, self._laser_yaw())
-        nearest = scan_geometry.nearest_in_sector(points, 0.0 if speed > 0 else 180.0, half)
-        if nearest is None:
-            return float(msg.range_max) * 100.0       # looking, and nothing there
-        overhang = (self.p.lidar_guard_front_overhang_m if speed > 0
-                    else self.p.lidar_guard_rear_overhang_m)
-        return max(0.0, nearest - overhang) * 100.0
+        lidar_x = self.p.lidar_guard_lidar_x_m
+        travel = guards.path_clearance_m(
+            scan_geometry.robot_points(msg, self._laser_yaw()), speed > 0, self.angle,
+            self.p.wheelbase_m, lidar_x,
+            front_x_m=lidar_x + self.p.lidar_guard_front_overhang_m,
+            rear_x_m=lidar_x - self.p.lidar_guard_rear_overhang_m,
+            half_width_m=self.p.lidar_guard_body_half_width_m + self.p.lidar_guard_side_margin_m,
+            lookahead_m=self.p.lidar_guard_lookahead_m)
+        if travel is None:
+            return float(msg.range_max) * 100.0       # looking, and nothing in the path
+        return travel * 100.0
 
     def _collision_blocks(self, speed: float) -> str:
         """Refuse to drive into something the sonar or lidar can see.

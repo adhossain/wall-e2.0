@@ -529,7 +529,7 @@ class VisionNode(Node):
         if on and not self._follow_subs:
             if self.follower is None and cv2 is not None:
                 from .follow import Follower
-                self.follower = Follower(self.fp)
+                self.follower = Follower(self.fp, log=self.get_logger().info)
             self._follow_speed = 0.0
             self._follow_info = {}
             self._follow_subs = [
@@ -602,7 +602,7 @@ class VisionNode(Node):
                         lambda: self._lidar_at(follower.bearing(width, pan_offset)))
 
         target, steer, info = 0.0, self._follow_steer, {}
-        if follower.locked and follower.box is not None:
+        if follower.locked and follower.box is not None and not follower.coasting:
             x, y, w, h = follower.box
             # Turn a fixed fraction of the angle error each frame: converges in
             # a few frames and stays stable with the servo lagging the camera.
@@ -650,7 +650,8 @@ class VisionNode(Node):
         self._follow_speed, self._follow_steer = current, steer
         speed = current if self.cv_drive else 0.0
         self._drive(speed, steer, "follow")
-        info.update({"kind": follower.kind, "locked": follower.locked, "note": follower.note,
+        info.update({"kind": follower.kind, "locked": follower.locked,
+                     "coasting": follower.coasting, "note": follower.note,
                      "speed": round(speed, 1), "steer": round(steer, 2)})
         self._follow_info = info
         return self._draw_follow(frame, follower, info)
@@ -666,7 +667,11 @@ class VisionNode(Node):
         if not follower.active:
             text("tap a person, face or object to follow", top, 0.8, white)
             return frame
-        if follower.locked and follower.box is not None:
+        if follower.coasting and follower.box is not None:
+            x, y, w, h = (int(v) for v in follower.box)
+            cv2.rectangle(frame, (x, y), (x + w, y + h), amber, 2)
+            text(follower.note, top, 0.9, amber)
+        elif follower.locked and follower.box is not None:
             x, y, w, h = (int(v) for v in follower.box)
             cv2.rectangle(frame, (x, y), (x + w, y + h), green, 2)
             distance = info.get("distance_m")

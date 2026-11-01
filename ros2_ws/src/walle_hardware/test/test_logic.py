@@ -85,10 +85,47 @@ def test_stopping_distance_matches_measurements():
     assert guards.stopping_cm(0, 69.9, 9.0, 0.12) == 0
 
 
-def test_sector_widens_in_a_turn():
-    assert guards.sector_half_width(25, 0, 0.16, 0.3) == 25
-    assert guards.sector_half_width(25, 20, 0.16, 0.3) > 25
-    assert guards.sector_half_width(25, 25, 0.16, 5.0) == 90
+GEOM = dict(wheelbase_m=0.16, lidar_x_m=0.115, front_x_m=0.215, rear_x_m=-0.045,
+            half_width_m=0.11, lookahead_m=0.5)
+
+
+def _at(x, y):
+    """A return at base_link (x, y), as (bearing, range) about the lidar."""
+    dx = x - GEOM["lidar_x_m"]
+    return (math.degrees(math.atan2(y, dx)), math.hypot(dx, y))
+
+
+def test_path_straight_ahead_and_behind():
+    ahead = guards.path_clearance_m([_at(0.515, 0.0)], True, 0.0, **GEOM)
+    assert ahead == pytest.approx(0.30, abs=0.015)
+    behind = guards.path_clearance_m([_at(-0.245, 0.02)], False, 0.0, **GEOM)
+    assert behind == pytest.approx(0.20, abs=0.015)
+    assert guards.path_clearance_m([_at(-0.245, 0.0)], True, 0.0, **GEOM) is None
+
+
+def test_path_ignores_a_cabinet_beside_the_car():
+    # The 2026-11-01 trap: a flat side 16 cm right of the lidar, running
+    # alongside the car. Not in the way straight, at either lock, or reversing.
+    wall = [_at(x / 100.0, -0.16) for x in range(-30, 45, 2)]
+    assert guards.path_clearance_m(wall, True, 0.0, **GEOM) is None       # straight on
+    assert guards.path_clearance_m(wall, False, 0.0, **GEOM) is None      # straight back
+    assert guards.path_clearance_m(wall, True, 25.0, **GEOM) is None      # turning away
+
+
+def test_path_turning_toward_the_side_wall_is_blocked():
+    wall = [_at(x / 100.0, -0.16) for x in range(-30, 60, 2)]
+    assert guards.path_clearance_m(wall, True, -25.0, **GEOM) is not None
+
+
+def test_path_arc_sees_what_straight_misses():
+    # Ahead-left: clear driving straight, in the way on full left lock.
+    target = [_at(0.30, 0.20)]
+    assert guards.path_clearance_m(target, True, 0.0, **GEOM) is None
+    assert guards.path_clearance_m(target, True, 25.0, **GEOM) is not None
+
+
+def test_path_ignores_the_robot_itself():
+    assert guards.path_clearance_m([_at(0.10, 0.05)], True, 0.0, **GEOM) is None
 
 
 def test_trim_works_on_magnitude():

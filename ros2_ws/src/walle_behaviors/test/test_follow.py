@@ -60,3 +60,30 @@ def test_object_tracking_follows_a_moving_target():
     cx = follower.box[0] + follower.box[2] / 2
     assert abs(cx - (300 + 56)) < 25
     assert follower.bearing(640, 0.0) < 0          # right of centre
+
+
+def _blank():
+    frame = np.full((480, 640, 3), 90, np.uint8)
+    cv2.rectangle(frame, (0, 300), (640, 480), (60, 120, 60), -1)
+    return frame
+
+
+def test_brief_disappearance_keeps_the_lock():
+    follower = Follower(P)
+    follower.select(300 / 640, 240 / 480)
+    t = 0.0
+    for frame in [_scene(0), _scene(2), _blank(), _blank(), _scene(4), _scene(6), _scene(8)]:
+        follower.update(frame, t, lambda: None)
+        t += 0.08
+    assert follower.locked and not follower.coasting
+
+
+def test_long_disappearance_is_lost():
+    follower = Follower(P)
+    follower.select(300 / 640, 240 / 480)
+    follower.update(_scene(0), 0.0, lambda: None)
+    t = 0.1
+    while t < 1.6:
+        follower.update(_blank(), t, lambda: None)
+        t += 0.08
+    assert not follower.locked

@@ -83,7 +83,13 @@ base:
       rear_sonar_setback_cm: 3.5
     lidar_guard:
       enabled: true
-      half_width_deg: 25.0
+      # Sweeps the body along its real path (straight or the steering arc).
+      # A wedge wide enough for a turn caught things BESIDE the car: a
+      # cabinet 16 cm off the side blocked both directions (2026-11-01).
+      lidar_x_m: 0.115             # MEASURED: lidar centre ahead of the rear axle
+      body_half_width_m: 0.08      # widest point (wheels/plates) from centreline
+      side_margin_m: 0.03
+      lookahead_m: 0.5
       front_overhang_m: 0.10       # lidar centre to camera lens (most forward), measured 2026-10-31
       rear_overhang_m: 0.16        # lidar centre to the rear-most point, measured 2026-10-31
       stale_s: 0.5

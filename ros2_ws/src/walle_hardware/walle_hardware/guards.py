@@ -25,19 +25,61 @@ def stopping_cm(speed: float, top_speed_cms: float, brake_cm: float,
     return velocity * latency_s + brake_cm * fraction * fraction
 
 
-def sector_half_width(base_half_deg: float, angle_deg: float, wheelbase_m: float,
-                      stop_m: float) -> float:
-    """Lidar guard sector half-width, widened by the heading swing the car
-    makes before it can stop.
+def path_clearance_m(points, forward: bool, angle_deg: float, wheelbase_m: float,
+                     lidar_x_m: float, front_x_m: float, rear_x_m: float,
+                     half_width_m: float, lookahead_m: float, step_m: float = 0.01):
+    """How far the car can travel on its current path before its body
+    reaches a lidar return, or None if nothing is in the way within
+    lookahead_m.
 
-    Widening (rather than swinging the sector to one side) looks at both
-    sides of the arc, so it errs toward stopping early; swinging could point
-    the sector past something dead ahead. The front sonar cannot do this --
-    at lock the car curves out of its beam within ~0.5 m (T-093n).
+    The body is swept along the real path -- straight, or the arc the
+    steering angle makes about the rear axle -- rather than taking the
+    nearest return in a wedge. A wedge wide enough to cover a turn also
+    takes in things beside the car: a cabinet 16 cm off the side read as an
+    obstacle 3 cm ahead AND behind, and the car could go nowhere.
+
+    points: [(bearing_deg, range_m)] about the lidar, + = left (robot_points).
+    Frame: base_link -- rear axle centre, x forward, y left. front_x_m and
+    rear_x_m are the body's outermost ends (rear_x_m negative behind the
+    axle); half_width_m includes any side margin wanted. Returns already
+    inside the footprint are the robot itself and are ignored.
     """
-    swing = 0.0
-    if angle_deg and wheelbase_m:
+    import numpy as np
+
+    if not points:
+        return None
+    pts = np.asarray(points, dtype=float)
+    bearing = np.radians(pts[:, 0])
+    px = lidar_x_m + pts[:, 1] * np.cos(bearing)
+    py = pts[:, 1] * np.sin(bearing)
+
+    def inside(x, y):
+        return (x >= rear_x_m) & (x <= front_x_m) & (np.abs(y) <= half_width_m)
+
+    keep = ~inside(px, py)
+    reach = lookahead_m + math.hypot(max(front_x_m, -rear_x_m), half_width_m)
+    keep &= np.hypot(px, py) <= reach
+    px, py = px[keep], py[keep]
+    if px.size == 0:
+        return None
+
+    s = np.arange(step_m, lookahead_m + step_m / 2, step_m) * (1.0 if forward else -1.0)
+    if abs(angle_deg) < 0.5 or not wheelbase_m:
+        heading = np.zeros_like(s)
+        ox, oy = s, np.zeros_like(s)
+    else:
         radius = wheelbase_m / math.tan(math.radians(abs(angle_deg)))
-        if radius:
-            swing = math.degrees(stop_m / radius)
-    return min(90.0, base_half_deg + abs(swing))
+        side = 1.0 if angle_deg > 0 else -1.0          # turn centre on the left for + angles
+        heading = side * s / radius
+        ox = radius * np.sin(np.abs(heading)) * np.sign(s)
+        oy = side * radius * (1.0 - np.cos(heading))
+    # Every return in the car's frame at every pose along the path: K x N.
+    dx = px[None, :] - ox[:, None]
+    dy = py[None, :] - oy[:, None]
+    c, sn = np.cos(heading)[:, None], np.sin(heading)[:, None]
+    lx = dx * c + dy * sn
+    ly = -dx * sn + dy * c
+    hit = inside(lx, ly).any(axis=1)
+    if not hit.any():
+        return None
+    return float(abs(s[int(np.argmax(hit))]) - step_m)
