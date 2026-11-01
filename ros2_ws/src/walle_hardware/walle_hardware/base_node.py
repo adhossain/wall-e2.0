@@ -131,6 +131,14 @@ DEFAULTS = {
     "stall.window_s": 0.7,
     "stall.min_travel_m": 0.015,
     "stall.guard": False,
+    # Traction boost: high-drag floors (rubber mat) slow the wheels at low
+    # throttle until they read as stalled. While the sensors see open space,
+    # add up to boost_max throttle points; only declare a stall once fully
+    # boosted and still not moving. 0 = off.
+    "stall.boost_max": 30.0,
+    "stall.boost_rate": 60.0,          # points per second, up and down
+    "stall.boost_below_ms": 0.05,      # boost while slower than this
+    "stall.boost_clear_cm": 25.0,      # ...and nothing seen closer than this
     # -- heading hold (OFF: the steering cannot resolve the correction)
     "heading_hold.enabled": False,
     "heading_hold.kp": 0.5,
@@ -242,6 +250,8 @@ class BaseNode(Node):
         self._stall_since = 0.0
         self._driving_since = None
         self._stall_direction = 0
+        self.boost = 0.0
+        self._boost_allowed = False
 
         # -- heading hold ----------------------------------------------------
         self.hold_yaw = 0.0
@@ -462,6 +472,8 @@ class BaseNode(Node):
         reason = self._guard(speed)
         if reason:
             speed = 0.0
+        elif speed and self.boost:
+            speed = math.copysign(min(100.0, abs(speed) + self.boost), speed)
         if reason != self.refused:
             if reason:
                 self.get_logger().warning(f"drive refused ({self.cmd_source}): {reason}")
@@ -659,12 +671,47 @@ class BaseNode(Node):
         if now - self._driving_since < self.p.stall_grace_s:
             self._stall_mark = (travelled, now)
             return
-        if abs(travelled - self._stall_mark[0]) >= self.p.stall_min_travel_m:
-            self._stall_mark = (travelled, now)
+        boosting = self._boost_allowed and self.boost < self.p.stall_boost_max - 0.5
+        if boosting or abs(travelled - self._stall_mark[0]) >= self.p.stall_min_travel_m:
+            self._stall_mark = (travelled, now)   # the window starts at full boost
         elif now - self._stall_mark[1] >= self.p.stall_window_s:
             self.stalled = True
             self.get_logger().warning("stalled: wheels driving but the car is not moving -- "
                                       "something below the sensors is in the way")
+
+    def _clearance_cm(self, speed: float) -> float | None:
+        """Free space in the driving direction by sonar and lidar, the
+        smaller wins; None when neither is reading."""
+        which = "front" if speed > 0 else "rear"
+        found = []
+        lidar_cm = self._lidar_clearance_cm(speed)
+        if lidar_cm is not None:
+            found.append(lidar_cm)
+        cached = self.ranges[which]
+        if (cached is not None and time.monotonic() - cached[1] <= self.p.collision_range_stale_s
+                and not math.isnan(cached[0].range)):
+            setback = getattr(self.p, f"collision_{which}_sonar_setback_cm")
+            found.append(math.inf if math.isinf(cached[0].range)
+                         else cached[0].range * 100.0 - setback)
+        return min(found) if found else None
+
+    def _update_boost(self, now: float, dt: float) -> None:
+        speed = 0.0 if self.refused else self.cmd_speed
+        if (not self.p.stall_boost_max or not speed or self.stalled
+                or self.encoders is None or self._driving_since is None):
+            self.boost = 0.0
+            self._boost_allowed = False
+            return
+        clear = self._clearance_cm(speed)
+        self._boost_allowed = clear is not None and clear >= self.p.stall_boost_clear_cm
+        v_left, v_right = self._wheel_speeds()
+        v = abs(v_left + v_right) / 2.0
+        step = self.p.stall_boost_rate * dt
+        if (self._boost_allowed and now - self._driving_since >= self.p.stall_grace_s
+                and v < self.p.stall_boost_below_ms):
+            self.boost = min(self.p.stall_boost_max, self.boost + step)
+        elif not self._boost_allowed or v >= 2 * self.p.stall_boost_below_ms:
+            self.boost = max(0.0, self.boost - step)
 
     def _stall_blocks(self, speed: float) -> str:
         if not self.p.stall_guard or not self.stalled or not speed:
@@ -793,6 +840,7 @@ class BaseNode(Node):
         dt = min(0.2, now - self._last_odom)
         self._last_odom = now
         self._update_odometry(now, dt)
+        self._update_boost(now, dt)
         self._update_stall(now)
         self._update_heading_hold(dt)
 
@@ -947,6 +995,7 @@ class BaseNode(Node):
                       "blocks_forward": bool(self._cliff_blocks(1.0)),
                       "reason": self._cliff_blocks(1.0)},
             "stalled": self.stalled,
+            "boost": round(self.boost, 1),
             "sleeping": self.sleeping,
             "drive_loop": {"enabled": self.p.heading_hold_enabled,
                            "correction": round(self.hold_correction, 2),

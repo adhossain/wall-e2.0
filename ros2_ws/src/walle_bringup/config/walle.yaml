@@ -94,6 +94,13 @@ base:
       window_s: 0.7
       min_travel_m: 0.015
       guard: false                 # true = refuse that direction once stalled
+      # Traction boost: on draggy floors (rubber mat) low throttle crawls and
+      # reads as a stall. With open space ahead, add up to boost_max points
+      # before calling it a stall. 0 turns it off.
+      boost_max: 30.0
+      boost_rate: 60.0             # points per second
+      boost_below_ms: 0.05         # boost while slower than 5 cm/s
+      boost_clear_cm: 25.0         # never boost toward anything this close
     heading_hold:                  # OFF: steering resolution is coarser than the drift
       enabled: false
       kp: 0.5

@@ -42,6 +42,7 @@ from walle_hardware.node_util import LATCHED, POWER_REQUEST, POWER_TOPIC, SENSOR
 from walle_interfaces.msg import DriveCommand, GimbalCommand
 
 from . import config, mapping, wifi
+from .audio import link as audio_link
 
 try:
     import psutil
@@ -446,6 +447,7 @@ class Bridge(Node):
         self._set_governor(config.SLEEP_GOVERNOR)
         self._set_camera_fps(self._sleep_camera_fps())
         self._camera_reasserted = time.monotonic()
+        threading.Thread(target=audio_link().sleep_zero, daemon=True).start()
         video = "camera paused" if config.PAUSE_CAMERA else "video stays on"
         self.last_event = f"asleep ({reason}) -- {video}, network on; any command wakes it"
         self.get_logger().info(self.last_event)
@@ -459,6 +461,7 @@ class Bridge(Node):
         self.power_pub.publish(String(data="awake"))
         self._set_governor(self.awake_governor)
         self._set_camera_fps(config.AWAKE_CAMERA_FPS)
+        threading.Thread(target=audio_link().wake_zero, daemon=True).start()
         self.last_event = f"awake ({reason}) -- sensors back in a second or two"
         self.get_logger().info(self.last_event)
         return {"status": "ok", "sleeping": False}

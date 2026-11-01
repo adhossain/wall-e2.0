@@ -1381,7 +1381,9 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
    tag can parse.                                                        */
 
 const AUDIO_RATE = 16000;
-const SEND_MS = 200;               // one POST per 200 ms of speech
+const SEND_MS = 80;
+let talkInflight = 0;
+const MAX_INFLIGHT = 3;
 
 let listenCtx = null, listenAbort = null, playHead = 0;
 
@@ -1533,6 +1535,7 @@ async function flushTalk() {
   while (talkCtx) {
     await new Promise((resolve) => setTimeout(resolve, SEND_MS));
     if (!talkCtx || !talkBuf.length) continue;
+    if (talkInflight >= MAX_INFLIGHT) continue;
 
     const chunks = talkBuf;
     talkBuf = [];
@@ -1542,15 +1545,13 @@ async function flushTalk() {
     let offset = 0;
     for (const c of chunks) { merged.set(c, offset); offset += c.length; }
 
-    try {
-      await fetch("/api/audio/speaker", {
-        method: "POST",
-        headers: { "Content-Type": "application/octet-stream" },
-        body: merged.buffer,
-      });
-    } catch (err) {
-      audioState("speaker dropped");
-    }
+    talkInflight++;
+    fetch("/api/audio/speaker", {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: merged.buffer,
+    }).catch(() => audioState("speaker dropped"))
+      .finally(() => talkInflight--);
   }
 }
 

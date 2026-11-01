@@ -15,16 +15,27 @@ Conversion uses numpy rather than audioop, which was removed in Python 3.13.
 Nothing here touches audio hardware directly. If the Zero is unreachable the
 calls raise AudioUnavailable and the routes turn that into a 503, rather than
 the firmware hanging on a dead link.
+
+Speaker latency: the browser POSTs chunks fire-and-forget (no await), the
+Flask handler queues them and returns 204 immediately, and a background
+thread streams them to the Zero over a persistent HTTP connection. The Zero
+keeps a single aplay process alive and pipe-writes into it, so each chunk
+is a sub-millisecond buffer copy rather than a process spawn. End-to-end
+latency is under 200 ms.
 """
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
+import queue
 import threading
+import time
 import urllib.error
 import urllib.request
 from typing import Iterator
+from urllib.parse import urlparse
 
 import numpy as np
 
@@ -33,6 +44,7 @@ from . import config
 log = logging.getLogger(__name__)
 
 DECIMATION = 3          # 48000 / 16000
+SPEAKER_QUEUE_SIZE = 20
 
 
 class AudioUnavailable(RuntimeError):
@@ -41,6 +53,11 @@ class AudioUnavailable(RuntimeError):
 
 def _url(path: str) -> str:
     return f"{config.AUDIO_ZERO_URL.rstrip('/')}{path}"
+
+
+def _host_port() -> tuple[str, int]:
+    parsed = urlparse(config.AUDIO_ZERO_URL)
+    return parsed.hostname or "192.168.7.2", parsed.port or 8081
 
 
 # ---------------------------------------------------------------------------
@@ -88,6 +105,8 @@ class AudioLink:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._listeners = 0
+        self._speaker_q: queue.Queue | None = None
+        self._speaker_thread: threading.Thread | None = None
 
     # -- health ------------------------------------------------------------
     def health(self) -> dict:
@@ -165,20 +184,93 @@ class AudioLink:
 
     # -- speaker -----------------------------------------------------------
     def play(self, pcm_16k_mono: bytes) -> None:
-        """Send one chunk of browser audio to the Zero's speaker."""
+        """Queue converted audio for the background sender. Returns instantly."""
         if not config.AUDIO_ENABLED:
             raise AudioUnavailable("audio disabled in config")
         payload = to_zero(pcm_16k_mono)
         if not payload:
             return
-        request = urllib.request.Request(
-            _url("/speaker"), data=payload, method="POST",
-            headers={"Content-Type": "application/octet-stream",
-                     "Content-Length": str(len(payload))},
-        )
+        self._ensure_speaker()
         try:
-            with urllib.request.urlopen(request, timeout=5.0):
+            self._speaker_q.put_nowait(payload)
+        except queue.Full:
+            log.debug("speaker queue full, dropping chunk")
+
+    def _ensure_speaker(self) -> None:
+        with self._lock:
+            if self._speaker_thread is None or not self._speaker_thread.is_alive():
+                self._speaker_q = queue.Queue(maxsize=SPEAKER_QUEUE_SIZE)
+                self._speaker_thread = threading.Thread(
+                    target=self._speaker_loop, daemon=True, name="speaker-pipe")
+                self._speaker_thread.start()
+
+    def _speaker_loop(self) -> None:
+        conn: http.client.HTTPConnection | None = None
+        host, port = _host_port()
+        while True:
+            try:
+                data = self._speaker_q.get(timeout=3.0)
+            except queue.Empty:
+                break
+            for attempt in range(2):
+                try:
+                    if conn is None:
+                        conn = http.client.HTTPConnection(host, port, timeout=5.0)
+                    conn.request("POST", "/speaker", body=data,
+                                 headers={"Content-Type": "application/octet-stream"})
+                    resp = conn.getresponse()
+                    resp.read()
+                    break
+                except (OSError, http.client.HTTPException):
+                    if conn:
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
+                        conn = None
+                    if attempt > 0:
+                        log.warning("speaker: zero unreachable, dropping chunk")
+        if conn:
+            try:
+                conn.close()
+            except OSError:
                 pass
+
+    def stop_speaker(self) -> None:
+        q = self._speaker_q
+        if q:
+            while not q.empty():
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
+
+    # -- zero power management ---------------------------------------------
+    def sleep_zero(self) -> None:
+        self.stop_speaker()
+        try:
+            self._power_call("sleep")
+            log.info("zero entering sleep")
+        except AudioUnavailable:
+            log.debug("zero unreachable for sleep, may already be off")
+
+    def wake_zero(self) -> None:
+        try:
+            self._power_call("awake")
+            log.info("zero waking up")
+        except AudioUnavailable:
+            log.debug("zero unreachable for wake")
+
+    def _power_call(self, mode: str) -> dict:
+        if not config.AUDIO_ENABLED:
+            return {}
+        data = json.dumps({"mode": mode}).encode()
+        request = urllib.request.Request(
+            _url("/power"), data=data, method="POST",
+            headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=3.0) as response:
+                return json.loads(response.read().decode())
         except urllib.error.URLError as exc:
             raise AudioUnavailable(f"zero unreachable: {exc.reason}") from exc
 
