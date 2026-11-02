@@ -55,6 +55,18 @@ class FollowParams:
     lidar_min_m: float = 0.25
     lidar_max_m: float = 4.0
     object_box_fraction: float = 0.22
+    # Never hold a target bigger than this share of the frame height, nor
+    # closer than min_distance_m by lidar: tapped while close, a person
+    # filled 76% of the picture and any step toward the car pushed them out.
+    max_hold_fraction: float = 0.55
+    min_distance_m: float = 0.6
+    too_close_fraction: float = 0.85    # bigger than this: never drive forward
+    reacquire_max: float = 0.7          # looser than match_max: back after a while, new angle
+    # A face or person the detector has not confirmed for this long is lost:
+    # the frame tracker alone happily stays locked on the background where
+    # someone stood, and with its fixed box size the car then "holds
+    # distance" from an empty spot while the person walks away.
+    confirm_s: float = 3.0
 
 
 def follow_command(rel: float, bearing_deg: float, p: FollowParams) -> tuple[float, float]:
@@ -90,8 +102,16 @@ def _contains(box, px: float, py: float, margin: float = 1.0) -> bool:
     return x <= px <= x + w and y <= py <= y + h
 
 
-def _hist(frame, box):
-    x, y, w, h = (int(v) for v in box)
+def _hist(frame, box, kind: str = "object"):
+    """Colour signature of the target. For a person, the middle of the
+    torso -- their clothes -- not the whole box, whose sides are background
+    that changes with every step; for anything else the inner 70%."""
+    x, y, w, h = box
+    if kind == "person":
+        x, y, w, h = x + 0.25 * w, y + 0.2 * h, 0.5 * w, 0.4 * h
+    elif kind == "object":
+        x, y, w, h = x + 0.15 * w, y + 0.15 * h, 0.7 * w, 0.7 * h
+    x, y, w, h = int(x), int(y), max(2, int(w)), max(2, int(h))
     roi = frame[y:y + h, x:x + w]
     if roi.size == 0:
         return None
@@ -150,6 +170,9 @@ class Follower:
         self.tracker = None
         self.scale = 1.0
         self.hist = None
+        self.hist0 = None                    # the look at the tap, never relearned
+        self._confirmed_at = 0.0
+        self.template_h = 0.0
         self.template = None
         self.ref_size = 0.0
         self.size = 0.0
@@ -183,9 +206,21 @@ class Follower:
             if self.active and self.kind in ("face", "person"):
                 d = lidar_now()
                 if d is not None and self.p.lidar_min_m <= d <= self.p.lidar_max_m:
-                    self.ref_dist = d
+                    # Scaled with the size cap, so lidar and size agree on how far.
+                    self.ref_dist = max(self.p.min_distance_m, d * self.size / self.ref_size)
+                self.log(f"follow: lidar at the tap {'none' if d is None else f'{d:.2f} m'}, "
+                         f"holding {'by size only' if not self.ref_dist else f'{self.ref_dist:.2f} m'}")
         if not self.active:
             return
+        if self.locked and self.kind in ("face", "person") \
+                and now - self._confirmed_at > self.p.confirm_s:
+            self.log(f"follow: {self.kind} lost -- the detector has not seen it for "
+                     f"{now - self._confirmed_at:.1f} s")
+            self.locked = False
+            self.lost_since = now
+            self._fail_since = None
+            self._next_search = now
+            self.note = f"{self.kind} lost -- searching"
         if self.locked:
             ok, box = self.tracker.update(self._small(frame))
             if ok:
@@ -233,6 +268,7 @@ class Follower:
         self.lost_since = None
         self._mismatches = 0
         self._fail_since = None
+        self._confirmed_at = now             # every (re)start comes from a detection
         self._next_refine = now + self.REFINE_S[self.kind]
 
     def _pick(self, frame, px: float, py: float, now: float) -> None:
@@ -252,14 +288,17 @@ class Follower:
                 kind, box = "object", (px - half, py - half, 2 * half, 2 * half)
         box = _clip_box(box, width, height)
         self.kind = kind
-        self.hist = _hist(frame, box)
+        self.hist = _hist(frame, box, kind)
         if self.hist is None:
             self.clear()
             return
+        self.hist0 = self.hist.copy()
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         x, y, w, h = (int(v) for v in box)
         self.template = gray[y:y + h, x:x + w].copy()
-        self.ref_size = self.size = float(box[3])
+        self.template_h = float(h)
+        self.size = float(box[3])
+        self.ref_size = min(self.size, self.p.max_hold_fraction * height)
         self._start(frame, box, now)
         self.note = f"locked on a {kind}"
         self.log(f"follow: locked on a {kind} at {[round(v) for v in box]}")
@@ -271,6 +310,7 @@ class Follower:
         found = self._measure(frame, _expand(self.box, 2.0, width, height)) if self.box else None
         if found is not None:
             box, size, distance = found
+            self._confirmed_at = now
             self.size = 0.6 * self.size + 0.4 * size if self.size else size
             x, y, w, h = self.box
             moved = math.hypot(box[0] + box[2] / 2 - (x + w / 2), box[1] + box[3] / 2 - (y + h / 2))
@@ -282,7 +322,7 @@ class Follower:
             self._mismatches = 0
             self._learn(frame, box, distance)
             return
-        distance = _distance(self.hist, _hist(frame, self.box))
+        distance = self._match(frame, self.box)
         if tracker_ok and distance <= self.p.match_max:
             self._mismatches = 0
             self._learn(frame, self.box, distance)
@@ -306,7 +346,7 @@ class Follower:
         if distance > self.p.learn_max:
             return
         rate = self.p.learn_rate
-        hist = _hist(frame, box)
+        hist = _hist(frame, box, self.kind)
         if hist is not None and hist.shape == self.hist.shape:
             self.hist = cv2.addWeighted(self.hist, 1.0 - rate, hist, rate, 0.0)
             cv2.normalize(self.hist, self.hist, 1.0, 0.0, cv2.NORM_L1)
@@ -344,8 +384,8 @@ class Follower:
             candidates = self._match_template(frame, None)
         scored = []
         for box in candidates:
-            distance = _distance(self.hist, _hist(frame, box))
-            if distance <= self.p.match_max:
+            distance = self._match(frame, box)
+            if distance <= self.p.reacquire_max:
                 scored.append((distance, box))
         if scored:
             box = min(scored, key=lambda item: item[0])[1]
@@ -355,8 +395,16 @@ class Follower:
             self.note = f"{self.kind} found again"
 
     def _match(self, frame, box) -> float:
-        """Bhattacharyya distance from the stored look: 0 same, 1 nothing alike."""
-        return _distance(self.hist, _hist(frame, box))
+        """Bhattacharyya distance, 0 same .. 1 nothing alike: the closer of the
+        learned look and the look at the tap. Learning only from confident
+        views can still drift (up close it saw only part of a person); the
+        tap-time look is what a returning target is recognised by."""
+        hist = _hist(frame, box, self.kind)
+        return min(_distance(self.hist, hist), _distance(self.hist0, hist))
+
+    def too_close(self, frame_height: int) -> bool:
+        """Filling most of the frame: one more step and it is out of view."""
+        return self.box is not None and self.box[3] >= self.p.too_close_fraction * frame_height
 
     # -- detectors -------------------------------------------------------------
     def _region(self, frame, roi, width_px: int, min_height: int = 0):
@@ -410,9 +458,12 @@ class Follower:
         area = gray[y0:y0 + h0, x0:x0 + w0]
         # Work at half size: plenty for a match, a quarter of the cost.
         area = cv2.resize(area, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
-        base = self.size / self.ref_size if self.ref_size and self.size else 1.0
+        base = self.size / self.template_h if self.template_h and self.size else 1.0
+        # Searching the whole frame after a loss: the target may come back much
+        # nearer or further away than when it was last seen.
+        spread = (0.85, 1.0, 1.18) if roi else (0.5, 0.7, 1.0, 1.4, 2.0)
         best = None
-        for factor in (base * 0.85, base, base * 1.18):
+        for factor in (base * f for f in spread):
             t = cv2.resize(self.template, None, fx=0.5 * factor, fy=0.5 * factor,
                            interpolation=cv2.INTER_AREA)
             if t.shape[0] < 8 or t.shape[1] < 8 or t.shape[0] >= area.shape[0] \

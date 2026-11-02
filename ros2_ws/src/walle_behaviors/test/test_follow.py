@@ -87,3 +87,53 @@ def test_long_disappearance_is_lost():
         follower.update(_blank(), t, lambda: None)
         t += 0.08
     assert not follower.locked
+
+
+def _scene_at(x: int, scale: float = 1.0):
+    frame = np.full((480, 640, 3), 90, np.uint8)
+    cv2.rectangle(frame, (0, 300), (640, 480), (60, 120, 60), -1)
+    w, h = int(80 * scale), int(120 * scale)
+    y = 300 - h
+    cv2.rectangle(frame, (x, y), (x + w, y + h), (30, 30, 220), -1)
+    cv2.circle(frame, (x + w // 2, y + h // 2), int(18 * scale), (240, 220, 20), -1)
+    return frame
+
+
+def test_tapped_too_close_backs_off():
+    follower = Follower(P)
+    frame = _scene_at(200, scale=3.5)                 # target ~420 px tall in 480
+    follower.select(340 / 640, 200 / 480)
+    follower.update(frame, 0.0, lambda: None)
+    assert follower.ref_size <= P.max_hold_fraction * 480 + 1
+    assert follower.size_rel() <= 0.0                 # bigger than the hold size: back off
+
+
+def test_target_found_again_after_leaving_and_returning_bigger():
+    follower = Follower(P)
+    follower.select(300 / 640, 240 / 480)
+    t = 0.0
+    for _ in range(3):
+        follower.update(_scene(0), t, lambda: None)
+        t += 0.08
+    while t < 2.0:                                    # gone for well over the grace period
+        follower.update(_blank(), t, lambda: None)
+        t += 0.08
+    assert not follower.locked
+    for _ in range(20):                               # back, further left and 1.4x bigger
+        follower.update(_scene_at(120, scale=1.4), t, lambda: None)
+        t += 0.08
+    assert follower.locked, follower.note
+    cx = follower.box[0] + follower.box[2] / 2
+    assert abs(cx - (120 + 56)) < 40
+
+
+def test_person_not_confirmed_by_the_detector_is_dropped():
+    follower = Follower(P)
+    follower.select(300 / 640, 240 / 480)
+    follower.update(_scene(0), 0.0, lambda: None)
+    follower.kind = "person"              # as if tapped on a person; the detector sees none here
+    t = 0.1
+    while t < P.confirm_s + 0.5 and follower.locked:
+        follower.update(_scene(0), t, lambda: None)
+        t += 0.1
+    assert not follower.locked and "searching" in follower.note

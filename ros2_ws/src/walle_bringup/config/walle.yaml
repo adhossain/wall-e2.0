@@ -1,4 +1,4 @@
-# Wall-E (RaspTank2 on the Hiwonder Ackermann chassis, Adeept Robot HAT V3)
+# WALL-E 2.0 (Hiwonder Ackermann chassis, Adeept Robot HAT V3)
 #
 # Every tunable in one place, ported from the old firmware's config.py.
 # Measured values that the web UI or the calibration tools write go to
@@ -222,7 +222,7 @@ oled:
     address: 60                    # 0x3C
     controller: sh1106             # random noise on screen = wrong controller
     rotate_180: true               # panel is mounted upside down
-    title: Wall-E
+    title: WALL-E 2.0
 
 behaviours:
   ros__parameters:
@@ -236,6 +236,7 @@ behaviours:
       slow_cm: 35.0
       stop_cm: 22.0
       rear_stop_cm: 15.0
+      reverse_speed: 40.0          # backing out; 22 stalled on the rubber mat
     keep:
       distance_cm: 35.0
       tolerance_cm: 6.0
@@ -278,7 +279,7 @@ web:
       port: 8888
     wifi:
       ap_fallback: true            # needs NetworkManager; Ubuntu server uses netplan
-      ap_ssid: rasp-tank
+      ap_ssid: WALL-E-2.0
       ap_password: hq6k2q99
     maps:
       dir: ~/.walle/maps

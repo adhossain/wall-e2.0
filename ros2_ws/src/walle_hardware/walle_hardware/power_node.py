@@ -88,6 +88,8 @@ DEFAULTS = {
 BATTERY_ABSENT_V = 1.0
 
 
+OFF_SCALE = "reading off the scale -- something right under the cliff sensor"
+
 class PowerNode(Node):
     def __init__(self) -> None:
         super().__init__("power")
@@ -118,6 +120,7 @@ class PowerNode(Node):
         self.bypassed = False
         self.fault = "no reading yet" if self.p.cliff_enabled else "disabled in config"
         self.spikes = 0
+        self._last_valid = time.monotonic()
         self._below = 0
         self._above = 0
         self._window: deque[float] = deque(maxlen=20)
@@ -286,8 +289,21 @@ class PowerNode(Node):
         if self.cliff_raw_pub.get_subscription_count():      # only for calibration tools
             self.cliff_raw_pub.publish(Float32(data=float(voltage)))
         if voltage > self.max_plausible:
+            # Still not counted toward tripping or clearing -- that is what
+            # keeps spikes from masking a real edge -- but the state is
+            # published, or everyone downstream sees a dead sensor. Nothing
+            # but off-scale readings means something is right under the
+            # sensor, closer than its range: not a drop, and not trustworthy.
             self.spikes += 1
+            if time.monotonic() - self._last_valid > 1.0 and self.p.cliff_enabled:
+                if self.healthy or self.fault != OFF_SCALE:
+                    self.get_logger().warning(f"cliff sensor off the scale ({voltage:.2f} V): "
+                                              "something right under it")
+                self.healthy = False
+                self.fault = OFF_SCALE
+            self._publish_cliff(False)
             return
+        self._last_valid = time.monotonic()
         self.cliff_voltage = voltage
         self._window.append(voltage)
         threshold = self.threshold

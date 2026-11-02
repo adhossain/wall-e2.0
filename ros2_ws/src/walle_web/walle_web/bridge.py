@@ -1001,6 +1001,44 @@ def _cliff_guard(b: Bridge, argument: str):
     return result
 
 
+# system <action>: the console's power menu. The commands match the sudoers
+# rule walle_bringup installs (sudoers/walle-power) word for word.
+SYSTEM_ACTIONS = {
+    "restart-service": (["/usr/bin/systemctl", "--no-block", "restart", "walle.service"],
+                        "Restarting the robot service -- back in about 30 seconds."),
+    "reboot": (["/usr/bin/systemctl", "reboot"],
+               "Restarting the Pi -- back in about a minute."),
+    "shutdown": (["/usr/bin/systemctl", "poweroff"],
+                 "Shutting down. Switch the power off once the Pi's green light stops blinking."),
+}
+
+
+def _system(b: Bridge, argument: str):
+    action = SYSTEM_ACTIONS.get(argument.strip())
+    if action is None:
+        return {"status": "error", "message": f"system takes {', '.join(SYSTEM_ACTIONS)}"}
+    command, message = action
+    # Checked now, so a missing rule is reported instead of failing silently
+    # after the reply has gone.
+    allowed = subprocess.run(["sudo", "-n", "-l", *command], capture_output=True)
+    if allowed.returncode != 0:
+        return {"status": "error",
+                "message": "not permitted -- run walle_bringup/scripts/setup_pi.sh once"}
+    _stop_all(b)
+    b.last_event = message
+    b.get_logger().warning(f"console asked to {argument.strip()}")
+
+    def run() -> None:
+        time.sleep(1.0)                    # let the reply reach the browser first
+        result = subprocess.run(["sudo", "-n", *command], capture_output=True, text=True)
+        # Restarting the service stops this very process mid-call, which
+        # reads as a failure with nothing on stderr; only report real errors.
+        if result.returncode > 0 and result.stderr.strip():
+            b.get_logger().error(f"{argument.strip()} failed: {result.stderr.strip()}")
+    threading.Thread(target=run, daemon=True).start()
+    return {"status": "ok", "message": message}
+
+
 GIMBAL_LIMIT_WORDS = ("left", "right", "up", "down", "unlock", "lock", "reset")
 
 
@@ -1159,6 +1197,7 @@ PREFIX = {
     "lights_solid": _lights_solid,
     "gimbalLimit": _gimbal_limit,
     "cliffGuard": _cliff_guard,
+    "system": _system,
     "brightness": _brightness,
     "CVFLColorSet": _cv_number("line_color"),
     "CVFLL1": _cv_number("line_row_1"),

@@ -162,6 +162,8 @@ class VisionNode(Node):
         self._follow_steer = 0.0
         self._follow_t = time.monotonic()
         self._follow_info: dict = {}
+        self._follow_lidar: float | None = None   # last accepted lidar distance to the target
+        self._follow_lidar_misses = 0
         self._scan = None
         self._joints: list[tuple[float, float, float]] = []   # (stamp s, pan, tilt) joint deg
         self._home_pan_deg = 0.0
@@ -602,6 +604,8 @@ class VisionNode(Node):
                         lambda: self._lidar_at(follower.bearing(width, pan_offset)))
 
         target, steer, info = 0.0, self._follow_steer, {}
+        if not follower.locked:
+            self._follow_lidar, self._follow_lidar_misses = None, 0
         if follower.locked and follower.box is not None and not follower.coasting:
             x, y, w, h = follower.box
             # Turn a fixed fraction of the angle error each frame: converges in
@@ -626,14 +630,40 @@ class VisionNode(Node):
                                                       speed=self.fp.gimbal_speed_dps))
             bearing = follower.bearing(width, pan_offset)
             rel, source, distance = follower.size_rel(), "size", None
+            if not follower.ref_dist and follower.kind in ("face", "person") and abs(rel) < 0.15:
+                # No lidar reference from the tap: take one now, while the
+                # size says the person is at the distance being held.
+                measured = self._lidar_at(bearing)
+                if measured is not None and self.fp.lidar_min_m <= measured <= self.fp.lidar_max_m:
+                    follower.ref_dist = max(self.fp.min_distance_m, measured / (1.0 + rel))
+                    self.get_logger().info(f"follow: lidar reference taken, holding "
+                                           f"{follower.ref_dist:.2f} m")
             if follower.ref_dist:
                 estimate = follower.ref_dist * (1.0 + rel)
                 measured = self._lidar_at(bearing)
-                if measured is not None and abs(measured - estimate) <= self.fp.lidar_agree * estimate:
+                last = self._follow_lidar
+                # The first lidar reading must agree with the size estimate
+                # (so a small object does not borrow the wall behind it); after
+                # that, continuity with the last one -- the box size freezes
+                # whenever the detector misses, and judging the lidar by a
+                # frozen size threw away "3.5 m" as the person walked off.
+                if measured is None:
+                    agrees = False
+                elif last is None:
+                    agrees = abs(measured - estimate) <= self.fp.lidar_agree * estimate
+                else:
+                    agrees = abs(measured - last) <= max(0.3, self.fp.lidar_agree * last)
+                if agrees:
                     rel, source, distance = measured / follower.ref_dist - 1.0, "lidar", measured
+                    self._follow_lidar, self._follow_lidar_misses = measured, 0
                 else:
                     distance = estimate
+                    self._follow_lidar_misses += 1
+                    if self._follow_lidar_misses >= 5:
+                        self._follow_lidar = None
             target, steer = follow_command(rel, bearing, self.fp)
+            if target > 0 and follower.too_close(height):
+                target = 0.0                     # filling the frame: closer loses it
             info = {"bearing": round(bearing, 1), "rel": round(rel, 2), "source": source,
                     "distance_m": None if distance is None else round(distance, 2),
                     "hold_m": None if not follower.ref_dist else round(follower.ref_dist, 2)}

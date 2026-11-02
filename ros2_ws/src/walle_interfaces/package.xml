@@ -3,7 +3,7 @@
 <package format="3">
   <name>walle_interfaces</name>
   <version>3.0.0</version>
-  <description>Messages shared by the Wall-E (RaspTank2 Ackermann) nodes.</description>
+  <description>Messages shared by the WALL-E 2.0 nodes.</description>
   <maintainer email="adhossain@gmail.com">adhossain</maintainer>
   <license>MIT</license>
 

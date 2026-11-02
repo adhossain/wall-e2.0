@@ -1,6 +1,6 @@
-# Wall-E on ROS 2 Jazzy
+# WALL-E 2.0 on ROS 2 Jazzy
 
-The RaspTank2 firmware (`oldfirmware/`, Raspberry Pi OS Trixie) migrated to
+WALL-E 2.0: the original firmware (`oldfirmware/`, Raspberry Pi OS Trixie) migrated to
 ROS 2 Jazzy on Ubuntu 24.04. Same robot: Pi 4, Adeept Robot HAT V3, Hiwonder
 Ackermann chassis, RPLIDAR C1. Same web console, same command names.
 

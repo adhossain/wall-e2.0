@@ -22,3 +22,10 @@ float32 steer
 # Who sent it (web, ir, avoid, keepDistance, line, ...). Shows up in the
 # base node's log when a command is refused.
 string source
+
+# > 0: a nudge. The base node stops once the car has moved this far (by the
+# encoders), and the collision guard only needs room for that distance plus
+# a margin and the brake slide, not its usual stopping distance. A short
+# run-up is what gets the car out of a tight spot -- 3 cm forward, then back
+# over a mat edge it could not climb from standstill. 0 = an ordinary command.
+float32 max_travel_m

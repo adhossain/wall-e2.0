@@ -25,6 +25,14 @@ def stopping_cm(speed: float, top_speed_cms: float, brake_cm: float,
     return velocity * latency_s + brake_cm * fraction * fraction
 
 
+def nudge_room_cm(remaining_cm: float, speed: float, brake_cm: float,
+                  margin_cm: float) -> float:
+    """Room a nudge needs: what is left of it, the brake slide at this speed
+    (it scales with speed squared, 9 cm at full throttle), and a margin."""
+    fraction = min(1.0, abs(speed) / 100.0)
+    return max(0.0, remaining_cm) + brake_cm * fraction * fraction + margin_cm
+
+
 def path_clearance_m(points, forward: bool, angle_deg: float, wheelbase_m: float,
                      lidar_x_m: float, front_x_m: float, rear_x_m: float,
                      half_width_m: float, lookahead_m: float, step_m: float = 0.01):

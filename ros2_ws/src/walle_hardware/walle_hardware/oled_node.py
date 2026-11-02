@@ -1,8 +1,8 @@
 """
 128x64 status display: IP (or the access point to join), battery, mode and
-the front range, so the robot is usable without a laptop.
+the front and rear ranges, so the robot is usable without a laptop.
 
-Reads /battery and /range/front directly, and /walle/ui_state (published by
+Reads /battery, /range/front and /range/rear directly, and /walle/ui_state (published by
 the web bridge: current mode and Wi-Fi summary). /oled/message
 (std_msgs/String) shows a line of text for three seconds.
 """
@@ -55,12 +55,14 @@ class OledNode(Node):
         self.font = ImageFont.load_default() if ImageFont else None
         self.battery = None
         self.distance = None
+        self.rear = None
         self.ui_state: dict = {}
         self.message = ""
         self.message_until = 0.0
         self.status = StatusPublisher(self, f"OLED at 0x{self.p.address:02X}")
         self.create_subscription(BatteryState, "/battery", self._on_battery, 10)
         self.create_subscription(Range, "/range/front", self._on_range, SENSOR)
+        self.create_subscription(Range, "/range/rear", self._on_rear, SENSOR)
         self.create_subscription(String, "/walle/ui_state", self._on_ui, LATCHED)
         self.create_subscription(String, "/oled/message", self._on_message, 10)
         if self.panel.available:
@@ -83,7 +85,10 @@ class OledNode(Node):
         self.battery = msg
 
     def _on_range(self, msg: Range) -> None:
-        self.distance = msg.range * 100.0 if math.isfinite(msg.range) else None
+        self.distance = msg.range * 100.0       # inf = nothing in range, nan = no data
+
+    def _on_rear(self, msg: Range) -> None:
+        self.rear = msg.range * 100.0
 
     def _on_ui(self, msg: String) -> None:
         try:
@@ -100,6 +105,9 @@ class OledNode(Node):
         draw = ImageDraw.Draw(image)
         text = lambda xy, s: draw.text(xy, s[:21], font=self.font, fill=255)  # noqa: E731
         text((0, 0), self.p.title)
+        mode = str(self.ui_state.get("mode", "manual"))
+        mode = ("manual" if mode == "none" else mode)[:max(0, 20 - len(self.p.title))]
+        draw.text((128 - 6 * len(mode), 0), mode, font=self.font, fill=255)   # 6 px per char
         draw.line((0, 11, 127, 11), fill=255)
         if time.monotonic() < self.message_until:
             text((0, 16), self.message)
@@ -120,8 +128,12 @@ class OledNode(Node):
         volts = self.battery.voltage if self.battery else 0.0
         percent = int(round(self.battery.percentage * 100)) if self.battery else 0
         text((0, 39), f"Bat {volts:.2f}V {percent}%")
-        distance = "-" if self.distance is None else f"{self.distance:.0f}cm"
-        text((0, 51), f"{str(self.ui_state.get('mode', 'manual'))[:10]} {distance}")
+        def show(cm):
+            if cm is None or math.isnan(cm):
+                return "-"                          # no data: sensor silent
+            return ">2m" if math.isinf(cm) else f"{cm:.0f}cm"
+        front, rear = show(self.distance), show(self.rear)
+        text((0, 51), f"Fwd {front}  Rear {rear}")       # 21 chars at 200 cm
         draw.rectangle((104, 39, 126, 49), outline=255, fill=0)
         fill = int(21 * max(0, min(100, percent)) / 100)
         if fill:

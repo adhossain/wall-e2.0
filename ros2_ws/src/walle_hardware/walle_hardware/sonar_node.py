@@ -99,7 +99,9 @@ class Channel:
                     log.warning(f"{self.name} ultrasonic pinned at max range for "
                                 f"{self._pinned} reads; treating it as no echo")
                 self.healthy = False
-                self.fault = (f"no echo -- check the {self.name} HC-SR04 wiring "
+                # Open space and a dead sensor both read as max range: say both.
+                self.fault = (f"no echo -- nothing within {self.sensor.max_cm / 100:.0f} m, "
+                              f"or check the {self.name} HC-SR04 wiring "
                               f"(Trig=GPIO{self.sensor.trigger}, Echo=GPIO{self.sensor.echo})")
         else:
             self._pinned = 0

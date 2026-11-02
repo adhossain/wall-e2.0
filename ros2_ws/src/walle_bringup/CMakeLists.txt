@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.8)
 project(walle_bringup)
 find_package(ament_cmake REQUIRED)
-install(DIRECTORY launch config urdf systemd netplan tmpfiles DESTINATION share/${PROJECT_NAME})
+install(DIRECTORY launch config urdf systemd netplan tmpfiles sudoers DESTINATION share/${PROJECT_NAME})
 install(PROGRAMS scripts/setup_pi.sh scripts/make_cert.sh DESTINATION share/${PROJECT_NAME}/scripts)
 ament_package()

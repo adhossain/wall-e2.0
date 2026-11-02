@@ -1,0 +1,3 @@
+# Lets the robot's web console restart its own service and reboot or power
+# off the Pi -- these three commands only. Installed by scripts/setup_pi.sh.
+adnan ALL=(root) NOPASSWD: /usr/bin/systemctl --no-block restart walle.service, /usr/bin/systemctl reboot, /usr/bin/systemctl poweroff

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#12140f">
-<title>RaspTank console</title>
+<title>WALL-E 2.0 console</title>
 <style>
 :root{
   --ink:#12140f;
@@ -225,6 +225,13 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
   letter-spacing:.08em;color:var(--amber)}
 #sleepBanner.on{display:block}
 #powerBtn{margin-left:10px;padding:2px 9px;font-size:11px}
+.pmenu{position:relative;display:inline-block}
+#powerMore{margin-left:3px;padding:2px 7px;font-size:11px}
+#powerMenu{position:absolute;right:0;top:calc(100% + 5px);z-index:30;min-width:160px;
+  display:flex;flex-direction:column;gap:5px;padding:7px;background:var(--panel-2);
+  border:1px solid var(--rule);border-radius:var(--radius);box-shadow:0 6px 18px rgba(0,0,0,.45)}
+#powerMenu[hidden]{display:none}
+#powerMenu button{text-align:left;font-size:12px}
 
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
@@ -235,10 +242,19 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
 <div id="sleepBanner" role="status"></div>
 
 <header class="masthead">
-  <h1>RaspTank</h1>
-  <span class="sub">Robot HAT V3 &middot; Pi 4</span>
+  <h1>WALL-E 2.0</h1>
+  <span class="sub">Pi 4 &middot; ROS 2</span>
   <span class="link-state"><span class="lamp" id="lamp"></span><span id="linkText">linking</span>
-    <button id="powerBtn" title="Sleep pauses the sensors and slows the CPU; video and network stay on">Sleep</button></span>
+    <button id="powerBtn" title="Sleep pauses the sensors and slows the CPU; video and network stay on">Sleep</button>
+    <span class="pmenu">
+      <button id="powerMore" aria-haspopup="menu" aria-expanded="false" aria-controls="powerMenu"
+              title="Restart or shut down">&#9662;</button>
+      <div id="powerMenu" role="menu" hidden>
+        <button role="menuitem" data-system="restart-service">Restart service</button>
+        <button role="menuitem" data-system="reboot">Restart Pi</button>
+        <button role="menuitem" class="danger" data-system="shutdown">Shut down Pi</button>
+      </div>
+    </span></span>
 </header>
 
 <div class="deck">
@@ -740,6 +756,37 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
   });
 
   /* ---------- sleep / wake ---------- */
+  /* power menu: restart the service, restart or shut down the Pi */
+  const powerMenu = $("powerMenu"), powerMore = $("powerMore");
+  function showPowerMenu(open){
+    powerMenu.hidden = !open;
+    powerMore.setAttribute("aria-expanded", String(open));
+  }
+  powerMore.addEventListener("click", (event) => {
+    event.stopPropagation();
+    showPowerMenu(powerMenu.hidden);
+  });
+  document.addEventListener("click", (event) => {
+    if(!powerMenu.hidden && !powerMenu.contains(event.target)) showPowerMenu(false);
+  });
+  document.addEventListener("keydown", (event) => {
+    if(event.key === "Escape") showPowerMenu(false);
+  });
+  const SYSTEM_CONFIRM = {
+    "restart-service": "Restart the robot service? The console reconnects in about 30 seconds.",
+    "reboot": "Restart the Pi? The robot is back in about a minute.",
+    "shutdown": "Shut down the Pi? It stays off until the power is switched off and on again.",
+  };
+  powerMenu.querySelectorAll("[data-system]").forEach((item) => {
+    item.addEventListener("click", async () => {
+      showPowerMenu(false);
+      const action = item.dataset.system;
+      if(!confirm(SYSTEM_CONFIRM[action])) return;
+      const result = await send("system " + action);
+      if(result && result.status === "ok") say(result.message);
+    });
+  });
+
   $("powerBtn").addEventListener("click", () => {
     send($("powerBtn").textContent === "Wake" ? "wake" : "sleep");
   });
@@ -883,7 +930,7 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
   feed.src = "/video_feed?t=" + Date.now();
   feed.addEventListener("error", () => {
     feed.hidden = true; feedVoid.hidden = false;
-    feedVoid.textContent = "No video. Check the ribbon cable, then run: rasptank-selftest";
+    feedVoid.textContent = "No video. Check the camera ribbon cable and that wall-e-camera.service is running.";
     setTimeout(() => { feed.hidden = false; feedVoid.hidden = true;
       feed.src = "/video_feed?t=" + Date.now(); }, 8000);
   });

@@ -4,7 +4,7 @@
   <name>walle_hardware</name>
   <version>3.0.0</version>
   <description>
-    Hardware nodes for the RaspTank2 on the Hiwonder Ackermann chassis with the
+    Hardware nodes for WALL-E 2.0 on the Hiwonder Ackermann chassis with the
     Adeept Robot HAT V3: base (motors, steering, encoders, odometry and the
     single guarded drive choke point), IMU, power/cliff, sonar, gimbal, lidar,
     LEDs, buzzer, IR remote and OLED.

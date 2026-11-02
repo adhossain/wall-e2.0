@@ -28,7 +28,7 @@ from . import config
 
 log = logging.getLogger(__name__)
 
-AP_CONNECTION = "rasptank-ap"
+AP_CONNECTION = "walle-ap"
 VALID_MODES = ("auto", "ap", "client")
 
 
@@ -46,7 +46,7 @@ def ap_password() -> str | None:
     password = str(password)
     if 8 <= len(password) <= 63:
         return password
-    fallback = str(getattr(config, "AP_PASSWORD_FALLBACK", "rasptank"))
+    fallback = str(getattr(config, "AP_PASSWORD_FALLBACK", "walle-2.0"))
     log.warning(
         "AP_PASSWORD is %d characters; WPA2 needs 8-63. Using AP_PASSWORD_FALLBACK "
         "instead so the access point still starts.", len(password))

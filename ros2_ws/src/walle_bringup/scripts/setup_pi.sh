@@ -64,6 +64,11 @@ done
 step "CPU governor access (sleep mode)"
 sudo install -m 644 "$BRINGUP/tmpfiles/walle-cpufreq.conf" /etc/tmpfiles.d/walle-cpufreq.conf
 sudo systemd-tmpfiles --create /etc/tmpfiles.d/walle-cpufreq.conf && ok "governor writable by dialout"
+# The console's Restart service / Restart Pi / Shut down buttons: sudo for
+# exactly those three commands, checked by visudo before it goes live.
+if sudo visudo -cf "$BRINGUP/sudoers/walle-power" >/dev/null; then
+  sudo install -m 440 "$BRINGUP/sudoers/walle-power" /etc/sudoers.d/walle-power && ok "power buttons allowed"
+fi
 
 step "Pi Zero USB link (usb0, 192.168.7.1/24, no gateway)"
 if [ ! -f /etc/netplan/60-usb-link.yaml ]; then

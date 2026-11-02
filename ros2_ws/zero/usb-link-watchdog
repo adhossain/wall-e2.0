@@ -1,0 +1,23 @@
+#!/bin/sh
+# Re-plug the USB Ethernet gadget when the Pi 4 stops getting through.
+# If the Pi 4 sends before this end's interface is up (both boot together),
+# the gadget can stop accepting data from the host while still sending to it;
+# reloading g_ether clears it.
+fails=0
+while true; do
+    sleep 20
+    [ "$(cat /sys/class/udc/*/state 2>/dev/null)" = configured ] || { fails=0; continue; }
+    if ping -c1 -W2 -I usb0 192.168.7.1 >/dev/null 2>&1; then
+        fails=0
+        continue
+    fi
+    fails=$((fails + 1))
+    if [ "$fails" -ge 3 ]; then
+        logger -t usb-link-watchdog "Pi 4 unreachable over usb0 for a minute: reloading g_ether"
+        modprobe -r g_ether
+        sleep 2
+        modprobe g_ether host_addr=12:22:33:44:55:66 dev_addr=12:22:33:44:55:77
+        fails=0
+        sleep 30
+    fi
+done

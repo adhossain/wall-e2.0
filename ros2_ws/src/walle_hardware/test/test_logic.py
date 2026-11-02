@@ -274,3 +274,9 @@ def test_imu_upside_down_mount_flips_y_and_z():
     assert np.allclose(r @ [0, 0, -1], [0, 0, 1])          # gravity up again
     assert np.allclose(r @ [0, 0, -2.0], [0, 0, 2.0])      # a left turn reads +z
     assert np.allclose(r @ [1, 0, 0], [1, 0, 0])
+
+
+def test_nudge_room_is_distance_plus_slide_and_margin():
+    assert guards.nudge_room_cm(3.0, 0.0, 9.0, 1.5) == pytest.approx(4.5)
+    assert guards.nudge_room_cm(3.0, 30.0, 9.0, 1.5) == pytest.approx(3.0 + 0.81 + 1.5)
+    assert guards.nudge_room_cm(-1.0, 30.0, 9.0, 1.5) == pytest.approx(0.81 + 1.5)   # done: margin only

@@ -4,7 +4,7 @@
   <name>walle_web</name>
   <version>3.0.0</version>
   <description>
-    Wall-E web console: serves the original RaspTank control pages and their
+    Wall-E web console: serves the WALL-E 2.0 control pages and their
     /api over HTTP(S), translating every command into ROS topics, services
     and parameters. Also the Pi Zero audio link, Wi-Fi fallback AP, the
     legacy :8888 WebSocket protocol and rosbag2 mapping runs.

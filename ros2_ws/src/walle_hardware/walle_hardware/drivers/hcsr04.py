@@ -23,7 +23,11 @@ import time
 from . import gpio
 
 SPEED_OF_SOUND_CM_S = 34_300.0
-ECHO_TIMEOUT_S = 0.06       # a no-object pulse is ~38 ms on most modules
+# A no-object pulse is 38-48 ms (the rear module: 47.8 ms, measured). The
+# width itself comes from kernel timestamps, but the edge reaches Python late
+# on a loaded Pi: 60 ms left the rear sonar ~12 ms of slack, so open space
+# timed out as "no pulse" and the sensor kept being declared dead.
+ECHO_TIMEOUT_S = 0.10
 
 
 class Ultrasonic:
@@ -69,7 +73,9 @@ class Ultrasonic:
         time.sleep(0.00001)          # >= 10 us; Python overshoots, which is fine
         lgpio.gpio_write(self._handle, self.trigger, 0)
         if not self._done.wait(ECHO_TIMEOUT_S) or self._width_ns is None:
-            return None
+            # The pulse started but its end has not reached us: nothing in
+            # range (or a very late edge), not a silent sensor.
+            return self.max_cm if self._rise is not None else None
         distance = self._width_ns / 1e9 * SPEED_OF_SOUND_CM_S / 2.0
         return round(min(distance, self.max_cm), 1)
 

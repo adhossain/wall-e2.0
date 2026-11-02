@@ -119,6 +119,21 @@ DEFAULTS = {
     # sonar measures from its own face; this keeps min_cm true at the bumper.
     "collision.front_sonar_setback_cm": 0.0,
     "collision.rear_sonar_setback_cm": 0.0,
+    # Nudges (DriveCommand.max_travel_m): a few cm at low speed, measured by
+    # the encoders; the guard then needs room for that, not a stopping distance.
+    "collision.nudge_max_m": 0.05,
+    "collision.nudge_max_speed": 30.0,
+    "collision.nudge_margin_cm": 1.5,
+    # Floor echo: on a ridged rubber mat both sonars hear the floor itself at
+    # a steady ~13 cm (tile reflects it away). A real object gets closer as
+    # the car moves toward it; a floor echo moves with the car. A reading
+    # that holds still over echo_learn_m of travel toward it, while the lidar
+    # sees that path clear, is ignored until it changes.
+    "collision.echo_learn_m": 0.025,
+    "collision.echo_hold_cm": 1.5,
+    "collision.echo_band_cm": 2.5,
+    "collision.echo_min_cm": 8.0,
+    "collision.echo_max_cm": 30.0,
     "lidar_guard.enabled": True,
     # The body swept along its path (straight or the steering arc), in
     # base_link: the lidar's x and the body's half width. Ends come from the
@@ -258,6 +273,11 @@ class BaseNode(Node):
         self._stall_direction = 0
         self.boost = 0.0
         self._boost_allowed = False
+        self.nudge_start: float | None = None     # encoder distance where it began
+        self.floor_echo: dict[str, float | None] = {"front": None, "rear": None}
+        self._echo_ref: dict[str, tuple[float, float] | None] = {"front": None, "rear": None}
+        self.nudge_limit = 0.0
+        self.nudge_sign = 0
 
         # -- heading hold ----------------------------------------------------
         self.hold_yaw = 0.0
@@ -394,7 +414,27 @@ class BaseNode(Node):
         self.cmd_speed = max(-100.0, min(100.0, float(msg.speed)))
         self.cmd_steer_fraction = max(-1.0, min(1.0, float(msg.steer)))
         self.cmd_angle = geo.angle_for_fraction(self.steer_cfg, self.cmd_steer_fraction)
+        travel = max(0.0, min(self.p.collision_nudge_max_m, float(msg.max_travel_m)))
+        sign = (self.cmd_speed > 0) - (self.cmd_speed < 0)
+        if travel and sign and self.encoders is not None:
+            # The same nudge is resent every 100 ms; only a new one restarts.
+            if self.nudge_start is None or sign != self.nudge_sign or travel != self.nudge_limit:
+                self.nudge_start = self._mean_distance()
+                self.nudge_sign, self.nudge_limit = sign, travel
+            cap = self.p.collision_nudge_max_speed
+            self.cmd_speed = max(-cap, min(cap, self.cmd_speed))
+        else:
+            self.nudge_start = None
+            self.nudge_limit = 0.0
         self._accept(msg.source or "cmd_drive")
+
+    def _nudge_remaining_cm(self) -> float | None:
+        """What is left of the current nudge, or None when there is none."""
+        if self.nudge_start is None:
+            return None
+        current = self._mean_distance()
+        moved = 0.0 if current is None else abs(current - self.nudge_start)
+        return max(0.0, self.nudge_limit - moved) * 100.0
 
     def _on_twist(self, msg: Twist) -> None:
         v = float(msg.linear.x)
@@ -475,10 +515,13 @@ class BaseNode(Node):
         angle = self._write_steering(angle)
         cap = geo.speed_cap(self.steer_cfg, angle, self.p.max_speed, self.p.speed_at_lock)
         speed = max(-cap, min(cap, self.cmd_speed))
+        remaining = self._nudge_remaining_cm()
+        if remaining is not None and remaining <= 0.0:
+            speed = 0.0                     # the nudge has gone its distance
         reason = self._guard(speed)
         if reason:
             speed = 0.0
-        elif speed and self.boost:
+        elif speed and self.boost and remaining is None:
             speed = math.copysign(min(100.0, abs(speed) + self.boost), speed)
         if reason != self.refused:
             if reason:
@@ -622,6 +665,10 @@ class BaseNode(Node):
             return ""
         which = "front" if speed > 0 else "rear"
         limit = self.p.collision_min_cm + self._stopping_cm(speed)
+        remaining = self._nudge_remaining_cm()
+        if remaining is not None:
+            limit = min(limit, guards.nudge_room_cm(remaining, speed, self.p.collision_brake_cm,
+                                                    self.p.collision_nudge_margin_cm))
         lidar_cm = self._lidar_clearance_cm(speed)
 
         if which == "rear" and not self.p.collision_rear_sonar:
@@ -634,6 +681,10 @@ class BaseNode(Node):
                 value = cached[0].range
                 sonar = "no echo" if math.isinf(value) else ("silent" if math.isnan(value)
                                                             else value * 100.0)
+                echo = self.floor_echo[which]
+                if isinstance(sonar, float) and echo is not None and \
+                        abs(sonar - echo) <= self.p.collision_echo_band_cm:
+                    sonar = "floor echo"                 # the lidar alone decides
         if sonar == "silent" or (sonar == "no echo" and self.p.collision_block_on_fault):
             # A working lidar covers for a sonar that cannot see: that is the
             # point of having two. Only stop when the lidar is not looking.
@@ -719,6 +770,45 @@ class BaseNode(Node):
             self.boost = min(self.p.stall_boost_max, self.boost + step)
         elif not self._boost_allowed or v >= 2 * self.p.stall_boost_below_ms:
             self.boost = max(0.0, self.boost - step)
+
+    def _sonar_cm(self, which: str) -> float | None:
+        cached = self.ranges[which]
+        if cached is None or time.monotonic() - cached[1] > self.p.collision_range_stale_s:
+            return None
+        value = cached[0].range
+        return value * 100.0 if math.isfinite(value) else None
+
+    def _update_floor_echo(self) -> None:
+        travelled = self._mean_distance()
+        moving = (self.output[0] + self.output[1]) / 2.0
+        for which, toward in (("front", 1.0), ("rear", -1.0)):
+            value = self._sonar_cm(which)
+            echo = self.floor_echo[which]
+            if echo is not None and (value is None or
+                                     abs(value - echo) > self.p.collision_echo_band_cm):
+                self.floor_echo[which] = None
+                self.get_logger().info(f"{which} sonar reading changed "
+                                       f"({'no echo' if value is None else f'{value:.0f} cm'}): "
+                                       "trusting it again")
+            if (travelled is None or value is None or moving * toward <= 0
+                    or not self.p.collision_echo_min_cm <= value <= self.p.collision_echo_max_cm):
+                self._echo_ref[which] = None
+                continue
+            lidar = self._lidar_clearance_cm(toward)
+            if lidar is None or lidar < value + 10.0:
+                self._echo_ref[which] = None            # the lidar sees something there too
+                continue
+            ref = self._echo_ref[which]
+            if ref is None or abs(value - ref[1]) > self.p.collision_echo_hold_cm:
+                self._echo_ref[which] = (travelled, value)
+                continue
+            if self.floor_echo[which] is None and \
+                    abs(travelled - ref[0]) >= self.p.collision_echo_learn_m:
+                self.floor_echo[which] = ref[1]
+                self.get_logger().warning(
+                    f"{which} sonar held {ref[1]:.0f} cm while the car moved "
+                    f"{abs(travelled - ref[0]) * 100:.0f} cm toward it, lidar clear: floor echo, "
+                    "ignoring it until it changes")
 
     def _stall_blocks(self, speed: float) -> str:
         if not self.p.stall_guard or not self.stalled or not speed:
@@ -848,6 +938,7 @@ class BaseNode(Node):
         self._last_odom = now
         self._update_odometry(now, dt)
         self._update_boost(now, dt)
+        self._update_floor_echo()
         self._update_stall(now)
         self._update_heading_hold(dt)
 
@@ -1002,6 +1093,19 @@ class BaseNode(Node):
                       "blocks_forward": bool(self._cliff_blocks(1.0)),
                       "reason": self._cliff_blocks(1.0)},
             "stalled": self.stalled,
+            "floor_echo": {k: (None if v is None else round(v, 1))
+                           for k, v in self.floor_echo.items()},
+            # What the lidar guard sweeps along the path, so planners can test
+            # a path the same way the guard will before asking to drive it.
+            "geometry": {
+                "lock_deg": list(geo.limits(self.steer_cfg)),
+                "wheelbase_m": self.p.wheelbase_m,
+                "lidar_x_m": self.p.lidar_guard_lidar_x_m,
+                "front_x_m": self.p.lidar_guard_lidar_x_m + self.p.lidar_guard_front_overhang_m,
+                "rear_x_m": self.p.lidar_guard_lidar_x_m - self.p.lidar_guard_rear_overhang_m,
+                "half_width_m": (self.p.lidar_guard_body_half_width_m
+                                 + self.p.lidar_guard_side_margin_m),
+            },
             "boost": round(self.boost, 1),
             "sleeping": self.sleeping,
             "drive_loop": {"enabled": self.p.heading_hold_enabled,

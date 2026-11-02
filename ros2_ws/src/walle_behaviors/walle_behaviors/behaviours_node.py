@@ -37,6 +37,8 @@ from walle_hardware.node_util import (LATCHED, OK, SENSOR, StatusPublisher, decl
 from walle_hardware.scan_geometry import nearest_in_sector, robot_points
 from walle_interfaces.msg import CliffState, DriveCommand, GimbalCommand
 
+from .path_plan import clearances, gentlest
+
 MODES = ("none", "avoid", "keepDistance", "steady")
 
 DEFAULTS = {
@@ -66,6 +68,28 @@ DEFAULTS = {
     "avoid.forward_s": 1.2,
     "avoid.steer_fraction": 1.0,
     "avoid.rear_stop_cm": 15.0,
+    # Path planning (lidar): every steering angle is swept along its path the
+    # way the base node's guard does, and the gentlest clear one is driven.
+    "avoid.lookahead_m": 0.6,
+    # Sonar echo the lidar cannot see (mesh, glass, anything low): plan as if
+    # a wall of this width stood across the front at the sonar's distance.
+    "avoid.sonar_wall_half_m": 0.30,
+    "avoid.front_sonar_x_m": 0.20,       # sonar face ahead of the rear axle (URDF)
+    "avoid.rear_sonar_x_m": -0.01,       # rear sonar face (URDF): just behind the axle
+    "avoid.reverse_need_cm": 12.0,
+    "avoid.reverse_min_s": 0.4,          # then re-plan forward every 0.1 s
+    "avoid.wiggle_need_cm": 15.0,        # forward room accepted once reversing has stalled
+    # Backing out at slow_speed (22) on full lock stalled on a rubber mat
+    # every time; reversing by hand at 55 went straight out. Reverse firmer.
+    "avoid.reverse_speed": 40.0,
+    # Reverse stalled against something low (a mat edge): nudge this far
+    # forward for a run-up, then reverse again -- what got it out by hand.
+    "avoid.nudge_max_cm": 4.0,
+    "avoid.nudge_speed": 30.0,
+    "avoid.front_sonar_setback_cm": 1.5,
+    "avoid.rear_sonar_setback_cm": 3.5,
+    "avoid.echo_band_cm": 2.5,           # matches the base node's floor-echo band
+    "avoid.probe_every_s": 3.0,
     # keepDistance
     "keep.distance_cm": 35.0,
     "keep.tolerance_cm": 6.0,
@@ -87,10 +111,15 @@ class BehavioursNode(Node):
         self._lock = threading.RLock()
         self._wake = threading.Event()
         self._running = True
-        self.command = (0.0, 0.0)
+        self.command = (0.0, 0.0, 0.0)          # speed, steer, nudge metres
         self._steady_base = None
         self._commit_side: str | None = None
         self._commit_until = 0.0
+        self._forward_blocked_until = 0.0
+        self._reverse_stalled_until = 0.0
+        self._reverse_stalled_steer: float | None = None
+        self._stalled_backouts = 0
+        self._probed_at = {"front": 0.0, "rear": 0.0}
         self._failed_turns = 0
 
         # sensor caches: (message, monotonic receipt time)
@@ -107,6 +136,7 @@ class BehavioursNode(Node):
 
         self.drive_pub = self.create_publisher(DriveCommand, "/cmd_drive", 10)
         self.gimbal_pub = self.create_publisher(GimbalCommand, "/gimbal/cmd", 10)
+        self.buzzer_pub = self.create_publisher(String, "/buzzer/command", 10)
         self.status = StatusPublisher(self, "behaviour engine")
         self.create_subscription(String, "/behaviour/mode", lambda m: self.start_mode(m.data), 10)
         # Sensor streams only while a mode runs: an idle engine taking ~150
@@ -177,6 +207,26 @@ class BehavioursNode(Node):
         value = cached[0].range
         return value * 100.0 if math.isfinite(value) else None
 
+    def sonar_view(self, which: str) -> float | None:
+        """What a sonar means for planning, in cm. No echo, or a reading the
+        base node has shown to be the floor (a rubber mat), is "far" -- but
+        only while the lidar is looking, so a blind car never drives on a
+        guess. None when nothing trustworthy is known."""
+        cached = self.ranges[which]
+        if cached is None or time.monotonic() - cached[1] > self.p.range_stale_s:
+            return None
+        value = cached[0].range
+        far = self.p.lidar_max_range_m * 100.0 if self.lidar_available() else None
+        if math.isnan(value):
+            return None
+        if math.isinf(value):
+            return far
+        cm = value * 100.0
+        echo = (self.base[0].get("floor_echo") or {}).get(which)
+        if echo is not None and abs(cm - echo) <= self.p.avoid_echo_band_cm:
+            return far
+        return cm
+
     def range_fault(self, which: str = "front") -> str:
         side = self.sonar[0].get(which, {})
         return side.get("fault") or "waiting for ultrasonic"
@@ -219,9 +269,9 @@ class BehavioursNode(Node):
         return nearest_in_sector(robot_points(self.scan[0], yaw), centre, half)
 
     # -- driving -------------------------------------------------------------
-    def drive(self, speed: float, steer: float = 0.0) -> None:
+    def drive(self, speed: float, steer: float = 0.0, nudge_m: float = 0.0) -> None:
         with self._lock:
-            self.command = (float(speed), float(steer))
+            self.command = (float(speed), float(steer), float(nudge_m))
         self._publish_drive()
 
     def stop(self) -> None:
@@ -230,8 +280,8 @@ class BehavioursNode(Node):
         self.drive(0.0, self.command[1])
 
     def _publish_drive(self) -> None:
-        speed, steer = self.command
-        msg = DriveCommand(speed=speed, steer=steer, source=self.mode)
+        speed, steer, nudge = self.command
+        msg = DriveCommand(speed=speed, steer=steer, source=self.mode, max_travel_m=nudge)
         msg.header.stamp = self.get_clock().now().to_msg()
         self.drive_pub.publish(msg)
 
@@ -258,8 +308,9 @@ class BehavioursNode(Node):
             self._steady_base = None
             self._commit_side = None
             self._failed_turns = 0
+            self._stalled_backouts = 0
         if previous != "none" or mode != "none":
-            self.command = (0.0, 0.0)
+            self.command = (0.0, 0.0, 0.0)          # speed, steer, nudge metres
             self._publish_drive()
         if mode != "none":
             self._wake.set()
@@ -314,24 +365,37 @@ class BehavioursNode(Node):
         self.stop()
         return True
 
-    def _creep(self, speed: float, seconds: float, floor_cm: float) -> bool:
+    def _creep(self, speed: float, seconds: float, floor_cm: float | None,
+               steer: float = 0.0) -> bool:
         """Drive forward, checking every 20 ms rather than once before a
-        blind burst of driving. False the instant something comes close."""
-        self.drive(speed, 0.0)
+        blind burst of driving. False the instant something comes close.
+        floor_cm None: no sonar check -- it looks straight ahead, not where
+        a turn is going."""
+        self.drive(speed, steer)
         deadline = time.time() + seconds
         while time.time() < deadline:
             if self.stalled():
                 self.stop()
                 self.detail = "stuck -- something no sensor can see"
                 return False
+            # The base node sees more than this distance does: the lidar
+            # sweeps the whole body along its path, the sonar is one narrow
+            # beam. Creeping on while it refuses left the car wedged against
+            # a corner, "slowing (26 cm)" forever. A refusal is an obstacle.
+            refused = self.blocked_reason()
+            if refused:
+                self.stop()
+                self.detail = f"blocked: {refused}"
+                return False
             if not self.cliff_safe():
                 self.stop()
                 self.detail = self.cliff_detail()
                 return False
-            distance = self.range_cm()
-            if distance is None or distance <= floor_cm:
-                self.stop()
-                return False
+            if floor_cm is not None:
+                distance = self.sonar_view("front")
+                if distance is None or distance <= floor_cm:
+                    self.stop()
+                    return False
             time.sleep(0.02)
         return True
 
@@ -371,6 +435,8 @@ class BehavioursNode(Node):
             behind = self._behind_cm()
             if behind is not None and behind <= self.p.avoid_rear_stop_cm:
                 break
+            if time.time() - started > 0.3 and self.blocked_reason():
+                break                           # the base will not reverse here either
             moved = True
             if time.time() - started >= self.p.avoid_reverse_s:
                 ahead = self.nearest(0.0, 25.0)
@@ -412,7 +478,7 @@ class BehavioursNode(Node):
 
     # -- modes ---------------------------------------------------------------
     def _step_avoid(self) -> None:
-        distance = self.range_cm()
+        distance = self.sonar_view("front")
         self.distance_cm = distance
 
         # A drop outranks an obstacle: a wall is a scratch, a table edge is
@@ -435,6 +501,213 @@ class BehavioursNode(Node):
             time.sleep(0.4)
             return
 
+        if self._step_avoid_planned(distance):
+            return
+        self._step_avoid_fallback(distance)
+
+    # -- path planning -------------------------------------------------------
+    def _path_table(self, forward: bool, candidates=None, sonar_cm: float | None = None):
+        """[(fraction, clear_cm)] per steering, or None if the lidar or the
+        base node's geometry is not available. sonar_cm adds the front
+        sonar's echo as a wall across the front."""
+        geometry = self.base[0].get("geometry")
+        if not geometry or not self.lidar_available():
+            return None
+        yaw = self.laser_yaw.get(self.scan[0].header.frame_id)
+        if yaw is None:
+            return None
+        points = robot_points(self.scan[0], yaw)
+        if sonar_cm is not None and sonar_cm <= self.p.avoid_clear_cm:
+            x = (self.p.avoid_front_sonar_x_m + sonar_cm / 100.0 if forward
+                 else self.p.avoid_rear_sonar_x_m - sonar_cm / 100.0) - geometry["lidar_x_m"]
+            half = self.p.avoid_sonar_wall_half_m
+            for i in range(int(half * 100) * 2 + 1):
+                y = -half + i / 100.0
+                points.append((math.degrees(math.atan2(y, x)), math.hypot(x, y)))
+        if candidates is None:
+            return clearances(points, forward, geometry, self.p.avoid_lookahead_m)
+        return clearances(points, forward, geometry, self.p.avoid_lookahead_m, candidates)
+
+    def _prefer_side(self) -> int:
+        if self._commit_side and time.time() < self._commit_until:
+            return 1 if self._commit_side == "left" else -1
+        return 0
+
+    def _commit(self, fraction: float) -> None:
+        side = "left" if fraction > 0 else "right"
+        if side != self._commit_side or time.time() >= self._commit_until:
+            self._commit_side = side
+            self._commit_until = time.time() + self.p.avoid_commit_s
+
+    def _forward_plan(self, distance: float | None):
+        table = self._path_table(True, sonar_cm=distance)
+        if table is None:
+            return None, None
+        # The lidar sees through mesh and glass and passes over anything low;
+        # the sonar does not. Sonar inside the stop distance, or the base node
+        # having just refused the last plan, means no forward path at any
+        # steering -- the guard refuses them all. Retrying the refused plan
+        # had the car nudging a screen door a thousand times.
+        if (distance is not None and distance <= self.p.avoid_stop_cm) \
+                or time.time() < self._forward_blocked_until:
+            return None, table
+        lock = self.base[0]["geometry"]["lock_deg"]
+        choice = gentlest(table, self.p.avoid_slow_cm, self._prefer_side(), lock_deg=lock)
+        if choice is None and time.time() < self._reverse_stalled_until:
+            # Reversing just stalled (a mat edge, a weak battery): a short
+            # forward leg changes the angle so the next reverse can get out.
+            choice = gentlest(table, self.p.avoid_wiggle_need_cm, self._prefer_side(),
+                              lock_deg=lock)
+        return choice, table
+
+    def _step_avoid_planned(self, distance: float) -> bool:
+        """Drive the gentlest clear path; back out only when there is none.
+        False when the lidar cannot plan, so the sonar-only routine runs."""
+        choice, table = self._forward_plan(distance)
+        if table is None:
+            return False
+        if choice is not None:
+            fraction, clear = choice
+            straightish = abs(fraction) <= 0.3
+            fast = (straightish and clear >= self.p.avoid_clear_cm
+                    and distance >= self.p.avoid_clear_cm)
+            if fraction:
+                self._commit(fraction)
+            self.detail = (f"clear ({min(clear, distance):.0f} cm)" if fraction == 0 else
+                           f"steering {'left' if fraction > 0 else 'right'} "
+                           f"{abs(fraction):.0%} ({clear:.0f} cm clear)")
+            moved = self._creep(self.p.avoid_speed if fast else self.p.avoid_slow_speed, 0.25,
+                                self.p.avoid_stop_cm if straightish else None, steer=fraction)
+            if moved:
+                self._stalled_backouts = 0
+            if not moved and self.detail.startswith("blocked"):
+                self._forward_blocked_until = time.time() + 1.0
+            return True
+        # Nothing clear ahead. If only the sonar says so, test it first.
+        if self._probe("front", distance):
+            return True
+        # Back out on the lock that swings the nose toward the more open side.
+        self.stop()
+        left = max(c for f, c in table if f > 0)
+        right = max(c for f, c in table if f < 0)
+        side = self._prefer_side() or (1 if left >= right else -1)
+        self._commit(side)
+        self._back_out(side)
+        return True
+
+    def _back_out(self, side: int) -> None:
+        """Reverse on the lock that swings the nose toward `side`. Behind is
+        judged by sweeping the body along the reverse path (plus the rear
+        sonar as a wall): a sofa beside the rear is not in the way, though a
+        wedge behind the car used to count it and report "boxed in"."""
+        options = (-side * 1.0, -side * 0.6, 0.0)
+        if self._reverse_stalled_steer is not None and time.time() < self._reverse_stalled_until:
+            # The last reverse stalled. Straight back first -- wheels on lock
+            # scrub sideways and add most of the drag -- then the other side.
+            stuck = self._reverse_stalled_steer
+            options = (0.0,) + tuple(sorted((-side * 1.0, -side * 0.6, side * 0.6),
+                                            key=lambda f: abs(f - stuck), reverse=True))
+
+        def rear_table():
+            rear = self.sonar_view("rear") if self.p.rear_sonar else None
+            return self._path_table(False, options, sonar_cm=rear) or []
+
+        steer = next((f for f, c in rear_table() if c >= self.p.avoid_reverse_need_cm), None)
+        if steer is None and self._probe("rear", self.sonar_view("rear")):
+            steer = next((f for f, c in rear_table() if c >= self.p.avoid_reverse_need_cm), None)
+        if steer is None:
+            room = ", ".join(f"{f:+.1f}: {c:.0f} cm" for f, c in rear_table())
+            self.detail = f"boxed in -- nothing clear ahead, behind ({room})"
+            time.sleep(1.0)
+            return
+        self.detail = f"backing out, swinging the nose {'left' if side > 0 else 'right'}"
+        self.drive(-abs(self.p.avoid_reverse_speed), steer)
+        started = time.time()
+        nudged = False
+        while time.time() - started < self.p.avoid_reverse_max_s and self.mode == "avoid":
+            time.sleep(0.1)
+            elapsed = time.time() - started
+            if elapsed > 0.3 and self.stalled():
+                if not nudged and self._nudge_forward():
+                    nudged = True                    # run-up taken: reverse again
+                    self.detail = "run-up taken, backing out again"
+                    self.drive(-abs(self.p.avoid_reverse_speed), steer)
+                    started = time.time()
+                    continue
+                self._reverse_stalled_until = time.time() + 4.0
+                self._reverse_stalled_steer = steer
+                self._stalled_backouts += 1
+                if self._stalled_backouts >= 3:
+                    self._give_up("can't go forward, and reversing stalls even after a run-up")
+                    return
+                break
+            if elapsed > 0.3 and self.blocked_reason():
+                break
+            left_behind = dict(rear_table()).get(steer)
+            if left_behind is not None and left_behind < self.p.avoid_reverse_need_cm / 2:
+                break
+            if elapsed >= self.p.avoid_reverse_min_s and self._forward_plan(self.sonar_view("front"))[0]:
+                break
+        self.stop()
+        self.detail = f"backed out {time.time() - started:.1f} s, nose {'left' if side > 0 else 'right'}"
+
+    def _probe(self, which: str, sonar_cm: float | None) -> bool:
+        """The sonar alone is in the way and the lidar sees that path clear:
+        nudge 3 cm toward it so the base node can tell a floor echo (which
+        moves with the car) from a real object (which gets closer)."""
+        if sonar_cm is None or sonar_cm > self.p.avoid_clear_cm:
+            return False
+        if time.time() - self._probed_at[which] < self.p.avoid_probe_every_s:
+            return False
+        forward = which == "front"
+        setback = (self.p.avoid_front_sonar_setback_cm if forward
+                   else self.p.avoid_rear_sonar_setback_cm)
+        if sonar_cm - setback < 6.5:                # no room for a 3 cm nudge plus margin
+            return False
+        lidar = self._path_table(forward, (0.0,))
+        if not lidar or lidar[0][1] < sonar_cm + 10.0:
+            return False                            # the lidar sees something there too
+        self._probed_at[which] = time.time()
+        self.detail = f"checking the {which} sonar's {sonar_cm:.0f} cm -- 3 cm test nudge"
+        self.drive(self.p.avoid_nudge_speed * (1 if forward else -1), 0.0, nudge_m=0.03)
+        time.sleep(0.8)
+        self.stop()
+        time.sleep(0.2)
+        return True
+
+    def _nudge_forward(self) -> bool:
+        """A few cm forward for a run-up. The base node measures it with the
+        encoders and lets it through with only that much room (plus a margin
+        and the brake slide), where an ordinary command would be refused.
+        False if there is not even a centimetre to spare."""
+        table = self._path_table(True, (0.0,))
+        if not table:
+            return False
+        room = table[0][1]
+        distance = self.sonar_view("front")
+        if distance is not None:
+            room = min(room, distance - self.p.avoid_front_sonar_setback_cm)
+        nudge_cm = min(self.p.avoid_nudge_max_cm, room - 2.5)
+        if nudge_cm < 1.0:
+            return False
+        self.detail = f"stuck behind -- {nudge_cm:.0f} cm run-up forward"
+        self.drive(self.p.avoid_nudge_speed, 0.0, nudge_m=nudge_cm / 100.0)
+        time.sleep(0.7)
+        self.stop()
+        time.sleep(0.15)
+        return True
+
+    def _give_up(self, why: str) -> None:
+        """Truly stuck: stop rather than grind the motors and flatten the
+        battery against something it cannot climb. A person has to help."""
+        self.stop()
+        self.start_mode("none")
+        self.detail = f"stuck -- {why}. Need a hand."
+        self.get_logger().warning(f"avoid gave up: {why}")
+        self.buzzer_pub.publish(String(data="alert"))
+
+    def _step_avoid_fallback(self, distance: float) -> None:
+        """Sonar and lidar sectors only -- used when the lidar cannot plan."""
         if distance <= self.p.avoid_stop_cm:
             self.detail = f"backing up ({distance:.0f} cm)"
             self.stop()
@@ -444,7 +717,7 @@ class BehavioursNode(Node):
             self.detail = f"clear ({distance:.0f} cm)"
             if self._creep(self.p.avoid_speed, 0.25, self.p.avoid_slow_cm):
                 return
-            self.detail = self.detail if self.detail.startswith(("stuck", "cliff")) else "obstacle ahead"
+            self.detail = self.detail if self.detail.startswith(("stuck", "cliff", "blocked")) else "obstacle ahead"
         else:
             self.detail = f"slowing ({distance:.0f} cm)"
             if self._creep(self.p.avoid_slow_speed, 0.2, self.p.avoid_stop_cm):
