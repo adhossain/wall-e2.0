@@ -34,15 +34,19 @@ from rcl_interfaces.srv import SetParameters
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
-from sensor_msgs.msg import BatteryState, CompressedImage, Imu, LaserScan, Range
+from sensor_msgs.msg import BatteryState, CompressedImage, Imu, LaserScan
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
 
-from walle_hardware.node_util import LATCHED, POWER_REQUEST, POWER_TOPIC, SENSOR, dumps
+from walle_hardware.node_util import (LATCHED, POWER_REQUEST, POWER_TOPIC, SENSOR, dumps,
+                                      watch_static_yaw)
 from walle_interfaces.msg import DriveCommand, GimbalCommand
 
-from . import config, mapping, wifi
+from . import config, mapping, profiler, wifi
 from .audio import link as audio_link
+from .claude_mode import ClaudeMode
+from .listener import WakeListener
+from .skills import NO_EVENTS, SkillsMixin
 
 try:
     import psutil
@@ -95,7 +99,41 @@ def _param(name: str, value) -> ParameterMsg:
     return ParameterMsg(name=name, value=v)
 
 
-class Bridge(Node):
+class OnDemand:
+    """A subscription that exists only while something is using it.
+
+    Every message costs the Python executor about a millisecond however
+    little the callback does, and the camera (30/s) and lidar (10/s) were
+    most of the bridge's CPU while nobody was looking at either. Users call
+    touch(); the slow tick drops the subscription after idle_s without one.
+    """
+
+    def __init__(self, node: Node, msg_type, topic: str, callback, qos, idle_s: float) -> None:
+        self.node, self.args, self.idle_s = node, (msg_type, topic, callback, qos), idle_s
+        self.sub = None
+        self.last = 0.0
+        self.since = 0.0
+        self._lock = threading.Lock()
+
+    def touch(self) -> None:
+        self.last = time.monotonic()
+        with self._lock:
+            if self.sub is None:
+                self.sub = self.node.create_subscription(*self.args, event_callbacks=NO_EVENTS)
+                self.since = self.last
+
+    @property
+    def active(self) -> bool:
+        return self.sub is not None
+
+    def expire(self) -> None:
+        with self._lock:
+            if self.sub is not None and time.monotonic() - self.last > self.idle_s:
+                self.node.destroy_subscription(self.sub)
+                self.sub = None
+
+
+class Bridge(SkillsMixin, Node):
     def __init__(self) -> None:
         super().__init__("web")
         for name, attribute in config.PARAMETERS.items():
@@ -115,8 +153,11 @@ class Bridge(Node):
         self._lock = threading.RLock()
 
         self.statuses: dict[str, tuple[dict, float]] = {}
-        self.front_range: tuple[Range, float] | None = None
         self.scan: LaserScan | None = None
+        self.scan_at = 0.0
+        self.laser_yaw: dict[str, float] = {}
+        watch_static_yaw(self, "base_link",
+                         lambda frame, yaw: self.laser_yaw.__setitem__(frame, yaw))
         self.imu_tilt = (0.0, 0.0)
         # Latest JPEG from each stream. With no camera mode running the
         # console shows camera_ros's own JPEG (encoded in C++, full rate);
@@ -137,25 +178,34 @@ class Bridge(Node):
         for name in STATUS_NODES:
             self.create_subscription(String, f"/{name}/status",
                                      lambda m, n=name: self._on_status(n, m), LATCHED)
-        self.create_subscription(Range, "/range/front", self._on_range, SENSOR)
-        self.create_subscription(LaserScan, "/scan", self._on_scan, SENSOR)
+        # The front distance comes from the sonar node's status; the lidar
+        # and the camera only flow while something uses them (OnDemand).
+        self.scan_sub = OnDemand(self, LaserScan, "/scan", self._on_scan, SENSOR, 10.0)
         self.imu_sub = None          # only while recording a map (tilt count)
         self.create_subscription(BatteryState, "/battery", self._on_battery, 10)
         latest = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
-        self.create_subscription(CompressedImage, "/vision/image/compressed",
-                                 lambda m: self._on_frame("vision", m), latest)
-        self.create_subscription(CompressedImage, "/camera/image_raw/compressed",
-                                 lambda m: self._on_frame("camera", m), latest)
+        self.video_subs = [
+            OnDemand(self, CompressedImage, "/vision/image/compressed",
+                     lambda m: self._on_frame("vision", m), latest, 5.0),
+            OnDemand(self, CompressedImage, "/camera/image_raw/compressed",
+                     lambda m: self._on_frame("camera", m), latest, 5.0),
+        ]
         self.create_subscription(String, "/ir/key", self._on_ir_key, 10)
         self.create_subscription(String, "/vision/motion", self._on_motion, 10)
 
         self._service_clients: dict[str, object] = {}
         self._client_group = ReentrantCallbackGroup()
         self.wifi = wifi.manager()
+        self.claude = ClaudeMode()
+        self._init_skills()
+        self.speaking_until = 0.0           # the wake listener is deaf while WALL-E talks
+        self.listener = WakeListener(self)
+        self.listener.start()
         self.recorder = mapping.BagRecorder(self)
 
         # -- power: sleep when idle, wake on any command ------------------
         self.sleeping = False
+        self.awake_since = 0.0
         self.last_activity = time.monotonic()
         self.power_error = ""
         self._camera_reasserted = 0.0
@@ -249,11 +299,9 @@ class Bridge(Node):
         data, received = self.statuses.get(name, ({}, 0.0))
         return data if time.monotonic() - received < STATUS_STALE_S else {}
 
-    def _on_range(self, msg: Range) -> None:
-        self.front_range = (msg, time.monotonic())
-
     def _on_scan(self, msg: LaserScan) -> None:
         self.scan = msg
+        self.scan_at = time.monotonic()
         pitch, roll = self.imu_tilt
         self.recorder.note_scan(max(abs(pitch), abs(roll)) > config.MAP_TILT_LIMIT_DEG)
 
@@ -271,6 +319,23 @@ class Bridge(Node):
     def frame(self) -> bytes | None:
         """The frame the console should show right now."""
         return self._frames[self._stream()] or self._frames["camera"]
+
+    def watch_video(self) -> None:
+        """Someone wants frames: keep the camera (and overlay) streams flowing."""
+        for sub in self.video_subs:
+            sub.touch()
+
+    def fresh_frame(self, timeout: float = 3.0) -> bytes | None:
+        """The current frame, waiting for one if the stream was idle."""
+        was_active = self.video_subs[1].active
+        self.watch_video()
+        if was_active and self.frame is not None:
+            return self.frame
+        with self.frame_condition:
+            old, deadline = self.frame, time.monotonic() + timeout
+            while self.frame is old and time.monotonic() < deadline:
+                self.frame_condition.wait(timeout=0.3)
+        return self.frame
 
     def camera_fps(self) -> float:
         stamps = self._camera_stamps
@@ -428,6 +493,10 @@ class Bridge(Node):
         """Why the robot is not idle, or '' if it is."""
         if self.manual_active:
             return "driving"
+        if self.job:
+            return f"Claude: {self.job}"
+        if self.claude.busy:
+            return "Claude is working"
         if self.mode() != "none":
             return f"mode {self.mode()}"
         if self.recorder.recording:
@@ -438,6 +507,8 @@ class Bridge(Node):
         busy = self.busy()
         if busy and reason == "idle":
             return {"status": "error", "message": f"not idle: {busy}"}
+        self.cancel_job()
+        self.claude.abort()
         self.stop_autonomy()
         self.drive_state = {"direction": "stop", "steer": 0.0}
         self.apply_drive()
@@ -458,6 +529,7 @@ class Bridge(Node):
         if not self.sleeping:
             return {"status": "ok", "sleeping": False}
         self.sleeping = False
+        self.awake_since = time.monotonic()
         self.power_pub.publish(String(data="awake"))
         self._set_governor(self.awake_governor)
         self._set_camera_fps(config.AWAKE_CAMERA_FPS)
@@ -475,7 +547,8 @@ class Bridge(Node):
                 "busy": self.busy(),
                 "governor": self._read_cpufreq("scaling_governor"),
                 "camera": ("paused" if self.sleeping and config.PAUSE_CAMERA
-                           else f"{self.camera_fps()} fps"),
+                           else f"{self.camera_fps()} fps" if self.video_subs[1].active
+                           else "idle (nobody watching)"),
                 "cpu_mhz": int(mhz) // 1000 if mhz.isdigit() else None,
                 "error": self.power_error}
 
@@ -489,7 +562,8 @@ class Bridge(Node):
             self._camera_reasserted = time.monotonic()
             self._set_camera_fps(self._sleep_camera_fps())
         if self.recorder.recording and self.imu_sub is None:
-            self.imu_sub = self.create_subscription(Imu, "/imu/data", self._on_imu, SENSOR)
+            self.imu_sub = self.create_subscription(Imu, "/imu/data", self._on_imu, SENSOR,
+                                                    event_callbacks=NO_EVENTS)
         elif not self.recorder.recording and self.imu_sub is not None:
             self.destroy_subscription(self.imu_sub)
             self.imu_sub = None
@@ -501,6 +575,10 @@ class Bridge(Node):
                   and time.monotonic() - self.last_activity > config.IDLE_TIMEOUT_S):
                 self.sleep("idle")
         self.recorder.check()
+        if self.recorder.recording:
+            self.scan_sub.touch()           # the map recorder counts tilted scans
+        for sub in (self.scan_sub, *self.video_subs):
+            sub.expire()
         self.ui_state_pub.publish(String(data=dumps({"mode": self.mode(),
                                                      "wifi": self.wifi.status()})))
 
@@ -572,9 +650,35 @@ class Bridge(Node):
                                                 steer=float(data.get("steer", 0)),
                                                 source="script"))
             return {"status": "ok"}
+        if title == "claudeAsk" and isinstance(data, dict):
+            return self.claude.ask(str(data.get("prompt", "")))
+        if title and str(title).startswith("claude"):
+            return self._claude_tool(str(title), data if isinstance(data, dict) else {})
         if title == "leds" and isinstance(data, dict):
             self.leds(f"solid {int(data.get('r', 0))} {int(data.get('g', 0))} {int(data.get('b', 0))}")
             return {"status": "ok"}
+        return {"status": "error", "message": f"unknown payload: {title}"}
+
+    def _claude_tool(self, title: str, data: dict) -> dict:
+        """Claude's tools (walle_mcp). Each is capped and guarded in skills.py."""
+        try:
+            if title == "claudeSurroundings":
+                return {"status": "ok", **self.surroundings()}
+            if title == "claudeLook":
+                return self.look(data.get("pan_deg", 0.0), data.get("tilt_deg", 0.0))
+            if title == "claudeSnapshot":
+                return self.snapshot()
+            if title == "claudeDrive":
+                return self.drive_distance(data.get("distance_cm", 0.0), data.get("steer", 0.0),
+                                           data.get("speed", 40.0))
+            if title == "claudeExplore":
+                return self.explore(data.get("seconds", 20.0))
+            if title == "claudeHalt":
+                return self.halt()
+            if title == "claudeSay":
+                return self.speak(data.get("text", ""), str(data.get("language", "en")))
+        except (TypeError, ValueError) as exc:
+            return {"status": "error", "message": f"bad arguments: {exc}"}
         return {"status": "error", "message": f"unknown payload: {title}"}
 
     # ======================================================================
@@ -593,9 +697,8 @@ class Bridge(Node):
         sonar = self.node_status("sonar") or {"healthy": False, "fault": "sonar node not running"}
 
         distance = behaviours.get("distance")
-        if distance is None and self.front_range and time.monotonic() - self.front_range[1] < 1.0:
-            value = self.front_range[0].range
-            distance = round(value * 100.0, 1) if math.isfinite(value) else None
+        if distance is None:
+            distance = (sonar.get("front") or {}).get("distance")
 
         cliff = dict(power.get("cliff") or {"enabled": True, "healthy": False,
                                             "fault": "power node not running"})
@@ -640,6 +743,7 @@ class Bridge(Node):
             "ir": self.node_status("ir_remote") or self._down("ir_remote"),
             "night": vision.get("night") or self._down("vision"),
             "wifi": self.wifi.status(),
+            "claude": {**self.claude.status(), "job": self.job, "voice": self.listener.status()},
             "cpu_temp": cpu_temperature(),
             "cpu": psutil.cpu_percent() if psutil else 0.0,
             "ram": psutil.virtual_memory().percent if psutil else 0.0,
@@ -654,6 +758,10 @@ class Bridge(Node):
         camera = dict(vision.get("camera") or self._down("vision", mode="none"))
         if self.sleeping and config.PAUSE_CAMERA:
             camera.update({"fps": 0.0, "available": True, "error": "paused while asleep"})
+        elif camera.get("mode", "none") == "none" and not self.video_subs[1].active:
+            alive = self.count_publishers("/camera/image_raw/compressed") > 0
+            camera.update({"fps": None, "available": alive,
+                           "error": "" if alive else "camera service not running"})
         elif camera.get("mode", "none") == "none":
             fps = self.camera_fps()
             camera["fps"] = fps
@@ -735,6 +843,7 @@ class Bridge(Node):
         mask = self.node_status("scan_filter")
         self_mm = float(mask.get("fallback_m", 0.22)) * 1000.0
         points, nearest, own = [], None, 0
+        self.scan_sub.touch()
         scan = self.scan
         if scan is not None:
             angle = scan.angle_min
@@ -769,6 +878,7 @@ class Bridge(Node):
         boundary = b"--frame\r\nContent-Type: image/jpeg\r\n\r\n"
         last = None
         while True:
+            self.watch_video()
             with self.frame_condition:
                 if self.frame is last:
                     self.frame_condition.wait(timeout=2.0)
@@ -793,6 +903,7 @@ def _drive(direction: str | None = None, steer: float | None = None):
             b.drive_state["direction"] = "stop"
             b.apply_drive()
             return
+        b.cancel_job()              # a person driving overrides Claude
         if direction is not None:
             b.drive_state["direction"] = direction
         if steer is not None:
@@ -872,6 +983,8 @@ def _steer_cal_result(name: str, key: str):
 
 
 def _stop_all(b: Bridge):
+    b.cancel_job()
+    b.claude.abort()
     b.drive_state = {"direction": "stop", "steer": 0.0}
     b.stop_autonomy()
     b.gimbal(GimbalCommand.STOP)
@@ -1183,6 +1296,12 @@ EXACT = {
     "wifi_ap": _wifi_mode("ap"),
     "wifi_auto": _wifi_mode("auto"),
     "wifi_client": _wifi_mode("client"),
+    # Claude mode
+    "claudeOn": lambda b: (threading.Thread(target=audio_link().warm_voices, daemon=True).start(),
+                           b.claude.set_enabled(True))[1],
+    "claudeOff": lambda b: (b.cancel_job(), b.claude.set_enabled(False))[1],
+    "claudeNew": lambda b: b.claude.new_chat(),
+    "claudeStop": lambda b: (b.halt(), b.claude.abort())[0],
 }
 
 PREFIX = {
@@ -1198,6 +1317,9 @@ PREFIX = {
     "gimbalLimit": _gimbal_limit,
     "cliffGuard": _cliff_guard,
     "system": _system,
+    "profile": lambda b, a: (threading.Thread(target=profiler.run, args=(float(a or 20),),
+                                              daemon=True).start(),
+                             {"status": "ok", "message": "profiling; see ~/.walle/profile.txt"})[1],
     "brightness": _brightness,
     "CVFLColorSet": _cv_number("line_color"),
     "CVFLL1": _cv_number("line_row_1"),

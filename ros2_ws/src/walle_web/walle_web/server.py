@@ -58,6 +58,7 @@ def lidar_page():
 @app.route("/video_feed")
 def video_feed():
     camera = bridge.node_status("vision").get("camera", {})
+    bridge.watch_video()
     if bridge.frame is None and not camera.get("available"):
         return Response("camera unavailable: " + (camera.get("error") or "vision node not running"),
                         status=503, mimetype="text/plain")
@@ -66,9 +67,10 @@ def video_feed():
 
 @app.route("/snapshot.jpg")
 def snapshot():
-    if bridge.frame is None:
+    frame = bridge.fresh_frame()
+    if frame is None:
         return Response("no frame yet", status=503, mimetype="text/plain")
-    return Response(bridge.frame, mimetype="image/jpeg")
+    return Response(frame, mimetype="image/jpeg")
 
 
 @app.route("/api/command", methods=["GET", "POST"])

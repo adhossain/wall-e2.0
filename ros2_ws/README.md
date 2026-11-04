@@ -171,6 +171,50 @@ How it works (`walle_behaviors/follow.py`, run by the vision node):
 Tunables are `vision.follow.*` in `walle.yaml`. `hfov_deg: 145` is the
 measured field of view of the wide IR lens (~4.4 px/deg at 640 px).
 
+## Claude mode
+
+**Autonomy → Claude mode**, then type (or press **Mic** and speak, English
+or বাংলা) what you want: "look left and tell me what you see", "drive to
+the black box", "explore the room for 30 seconds". Claude works out the
+steps and calls the robot's tools; the transcript shows each step.
+**Stop** (or End autonomy, or any drive control) takes over at once;
+**New chat** forgets the conversation.
+
+How it works:
+
+- `walle_web/claude_mode.py` runs Claude Code headless (`claude -p`) with
+  one MCP server and no built-in tools, so it can use the robot but cannot
+  run commands or touch files. Claude Code must be installed and logged in
+  for the service user; the binary is found on PATH, in `~/.local/bin` or
+  in the VS Code extension (`claude.command` overrides).
+- `walle_web/walle_mcp.py` is that MCP server (stdlib only): `get_status`,
+  `get_surroundings`, `look` (turns the head, returns a photo), `drive`
+  (a measured distance on a fixed steering), `explore` (the Avoid mode for
+  N seconds), `stop`, `say` (espeak-ng, English or Bangla) and `remember`
+  (notes in `~/.walle/claude/memory.md`, fed back into its instructions).
+- `walle_web/skills.py` does the work in the bridge. `get_surroundings`
+  sweeps the body along each steering arc with the lidar guard's own check,
+  so Claude sees the same clear distances the guard will enforce. Drives
+  are capped (100 cm, 50 % throttle) and end on the distance, a base-node
+  refusal (reported back with its reason), no progress for 2 s, or a person
+  taking over.
+
+Settings are `web.claude.*` in `walle.yaml`; `model: sonnet` answers a
+typical request in 15-20 s.
+
+**Voice.** WALL-E speaks with Piper (offline neural voices in
+`~/.local/share/piper`): `en_US-lessac` for English and `bn_BD-google`
+speaker 12 for Bangla (`web.tts.*`; espeak-ng is the fallback). The old
+2023 Piper binary cannot read the Bangla voice's diphthong entries, so
+they are removed from its `.onnx.json` (original kept as `.orig`).
+
+**"Hey WALL-E".** While Claude mode is on, `walle_web/listener.py` listens
+on the robot's own mic (the Codec Zero on the Pi Zero) with Vosk
+(`~/.local/share/vosk`, English small model). Say "Hey WALL-E", wait for
+the beep, then say the request; the pause at the end sends it to Claude.
+It is deaf while WALL-E talks or works. English only -- for Bangla use
+the console's Mic button. Settings: `web.voice.*`.
+
 ## Calibration: redo everything positional
 
 In this order, with the stack running:

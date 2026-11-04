@@ -27,13 +27,19 @@ latency is under 200 ms.
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import logging
 import queue
+import select
+import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
+import wave
+from pathlib import Path
 from typing import Iterator
 from urllib.parse import urlparse
 
@@ -99,6 +105,55 @@ def to_zero(raw: bytes) -> bytes:
 
 
 # ---------------------------------------------------------------------------
+# Speech
+# ---------------------------------------------------------------------------
+class PiperVoice:
+    """One long-lived Piper process per voice.
+
+    Loading a voice costs 3-4 s on the Pi 4, more than speaking the
+    sentence, so the process stays up: in --output_dir mode Piper reads one
+    line of text at a time, writes a WAV for it and prints the file's path.
+    """
+
+    TIMEOUT_S = 30.0
+
+    def __init__(self, command: list[str]) -> None:
+        self.command = command
+        self.outdir = tempfile.mkdtemp(prefix="walle-tts-")
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen | None = None
+
+    def _ensure(self) -> subprocess.Popen:
+        if self._proc is None or self._proc.poll() is not None:
+            self._proc = subprocess.Popen(
+                [*self.command, "--output_dir", self.outdir],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, bufsize=1)
+        return self._proc
+
+    def say(self, text: str) -> bytes:
+        line = " ".join(text.split())
+        with self._lock:
+            proc = self._ensure()
+            proc.stdin.write(line + "\n")
+            proc.stdin.flush()
+            ready, _, _ = select.select([proc.stdout], [], [], self.TIMEOUT_S)
+            path = proc.stdout.readline().strip() if ready else ""
+            if not path:
+                self.close()
+                raise subprocess.TimeoutExpired(self.command, self.TIMEOUT_S)
+        try:
+            return Path(path).read_bytes()
+        finally:
+            Path(path).unlink(missing_ok=True)
+
+    def close(self) -> None:
+        if self._proc is not None and self._proc.poll() is None:
+            self._proc.kill()
+        self._proc = None
+
+
+# ---------------------------------------------------------------------------
 # Link
 # ---------------------------------------------------------------------------
 class AudioLink:
@@ -107,6 +162,7 @@ class AudioLink:
         self._listeners = 0
         self._speaker_q: queue.Queue | None = None
         self._speaker_thread: threading.Thread | None = None
+        self._voices: dict[str, PiperVoice] = {}
 
     # -- health ------------------------------------------------------------
     def health(self) -> dict:
@@ -235,6 +291,87 @@ class AudioLink:
                 conn.close()
             except OSError:
                 pass
+
+    # -- speech ------------------------------------------------------------
+    ESPEAK_VOICES = {"en": "en-us", "bn": "bn"}
+    SPEECH_CHUNK_S = 0.2
+
+    def speak(self, text: str, language: str = "en") -> float:
+        """Say text through the robot's speaker. Blocks until the last chunk
+        is queued; returns the length of the speech in seconds.
+
+        Piper (offline neural voices, natural-sounding, English and Bangla)
+        when its binary and the voice for the language are installed, else
+        espeak-ng's robot voice. Both give mono 16-bit audio at the voice's
+        own rate; that is resampled to the 16 kHz mono the speaker path takes
+        and fed in at real time so the 20-chunk queue never drops words.
+        """
+        try:
+            voiced = self._piper(text, language)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+            log.warning("piper failed, falling back to espeak-ng: %s", exc)
+            voiced = None
+        try:
+            rate, samples = voiced or self._espeak(text, language)
+        except FileNotFoundError as exc:
+            raise AudioUnavailable(f"no speech engine: {exc}") from exc
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            raise AudioUnavailable(f"speech failed: {exc}") from exc
+        if not len(samples):
+            return 0.0
+        target = config.AUDIO_BROWSER_RATE
+        positions = np.arange(0, len(samples), rate / target)
+        pcm = np.interp(positions, np.arange(len(samples)), samples).astype("<i2").tobytes()
+        self.wake_zero()
+        step = int(target * self.SPEECH_CHUNK_S) * 2
+        started = time.monotonic()
+        for i, offset in enumerate(range(0, len(pcm), step)):
+            # keep at most ~1 s queued ahead of the speaker
+            ahead = i * self.SPEECH_CHUNK_S - (time.monotonic() - started)
+            if ahead > 1.0:
+                time.sleep(ahead - 1.0)
+            self.play(pcm[offset:offset + step])
+        return len(pcm) / 2 / target
+
+    def warm_voices(self) -> None:
+        """Load the Piper voices now, so the first sentence is not 5 s late."""
+        for language in ("en", "bn"):
+            try:
+                self._piper(".", language)
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+                log.warning("could not preload the %s voice: %s", language, exc)
+
+    def _piper(self, text: str, language: str):
+        """(rate, samples) from Piper, or None if it or the voice is missing."""
+        if config.TTS_ENGINE != "piper":
+            return None
+        home = Path(config.PIPER_DIR).expanduser()
+        binary = home / "piper" / "piper"
+        voice = {"en": config.TTS_VOICE_EN, "bn": config.TTS_VOICE_BN}.get(language)
+        model = home / "voices" / f"{voice}.onnx"
+        if not voice or not binary.exists() or not model.exists():
+            return None
+        meta = json.loads(model.with_suffix(".onnx.json").read_text(encoding="utf-8"))
+        command = [str(binary), "-m", str(model), "-q",
+                   "--length_scale", str(config.TTS_LENGTH_SCALE)]
+        if language == "bn" and meta.get("num_speakers", 1) > 1:
+            command += ["-s", str(int(config.TTS_BN_SPEAKER))]
+        with self._lock:
+            voice_proc = self._voices.get(language)
+            if voice_proc is None or voice_proc.command != command:
+                if voice_proc:
+                    voice_proc.close()
+                voice_proc = self._voices[language] = PiperVoice(command)
+        wav_bytes = voice_proc.say(text)
+        with wave.open(io.BytesIO(wav_bytes)) as wav:
+            return wav.getframerate(), np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2")
+
+    def _espeak(self, text: str, language: str):
+        voice = self.ESPEAK_VOICES.get(language, language)
+        out = subprocess.run(["espeak-ng", "-v", voice, "-s", "150", "--stdout", text],
+                             capture_output=True, timeout=30, check=True).stdout
+        with wave.open(io.BytesIO(out)) as wav:
+            return wav.getframerate(), np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2")
 
     def stop_speaker(self) -> None:
         q = self._speaker_q

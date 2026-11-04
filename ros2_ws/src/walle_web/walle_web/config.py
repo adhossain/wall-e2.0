@@ -70,6 +70,29 @@ PAUSE_CAMERA = True         # asleep: camera at its slowest, video not relayed
 SLEEP_CAMERA_FPS = 10       # only if PAUSE_CAMERA is False; 0 = leave it alone
 AWAKE_CAMERA_FPS = 30
 
+# -- Speech (audio.py) ---------------------------------------------------------------
+TTS_ENGINE = "piper"        # piper = natural offline voices; espeak = robot voice
+PIPER_DIR = "~/.local/share/piper"   # piper/piper binary and voices/*.onnx
+TTS_VOICE_EN = "en_US-lessac-medium"
+TTS_VOICE_BN = "bn_BD-google-medium"
+TTS_BN_SPEAKER = 12         # of 16 (0-15); 12 and 15 are clearly female voices
+TTS_LENGTH_SCALE = 1.0      # > 1 speaks slower
+
+# -- "Hey WALL-E" (listener.py) -------------------------------------------------------
+VOICE_WAKE = True           # listen on the robot's mic while Claude mode is on
+VOSK_DIR = "~/.local/share/vosk"     # python/ (unpacked wheel) and models/
+VOSK_MODEL = "vosk-model-small-en-us-0.15"
+VOICE_COMMAND_S = 8.0       # after the beep, how long to wait for the sentence
+
+# -- Claude mode (claude_mode.py) ----------------------------------------------------
+CLAUDE_COMMAND = ""         # "" = find Claude Code on PATH, ~/.local/bin or the VS Code extension
+CLAUDE_MODEL = "sonnet"     # quick enough for a robot; "opus" thinks harder but slower
+CLAUDE_TIMEOUT_S = 300      # one request may take this long, then it is stopped
+CLAUDE_FORGET_S = 1800      # start a fresh conversation after this much quiet
+CLAUDE_MAX_DRIVE_CM = 100   # longest single drive Claude may ask for
+CLAUDE_MAX_SPEED = 50       # throttle cap for Claude's drives, percent
+CLAUDE_MAX_EXPLORE_S = 60
+
 # -- ROS parameter name -> this module's attribute ----------------------------------
 PARAMETERS = {
     "http_host": "HTTP_HOST", "http_port": "HTTP_PORT", "https_enabled": "HTTPS_ENABLED",
@@ -90,4 +113,13 @@ PARAMETERS = {
     "power.idle_timeout_s": "IDLE_TIMEOUT_S", "power.sleep_governor": "SLEEP_GOVERNOR",
     "power.awake_governor": "AWAKE_GOVERNOR",
     "power.pause_camera": "PAUSE_CAMERA", "power.sleep_camera_fps": "SLEEP_CAMERA_FPS", "power.awake_camera_fps": "AWAKE_CAMERA_FPS",
+    "tts.engine": "TTS_ENGINE", "tts.piper_dir": "PIPER_DIR",
+    "tts.voice_en": "TTS_VOICE_EN", "tts.voice_bn": "TTS_VOICE_BN",
+    "tts.bn_speaker": "TTS_BN_SPEAKER", "tts.length_scale": "TTS_LENGTH_SCALE",
+    "voice.wake": "VOICE_WAKE", "voice.vosk_dir": "VOSK_DIR", "voice.vosk_model": "VOSK_MODEL",
+    "voice.command_s": "VOICE_COMMAND_S",
+    "claude.command": "CLAUDE_COMMAND", "claude.model": "CLAUDE_MODEL",
+    "claude.timeout_s": "CLAUDE_TIMEOUT_S", "claude.forget_s": "CLAUDE_FORGET_S",
+    "claude.max_drive_cm": "CLAUDE_MAX_DRIVE_CM", "claude.max_speed": "CLAUDE_MAX_SPEED",
+    "claude.max_explore_s": "CLAUDE_MAX_EXPLORE_S",
 }

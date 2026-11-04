@@ -106,8 +106,12 @@ class OledNode(Node):
         text = lambda xy, s: draw.text(xy, s[:21], font=self.font, fill=255)  # noqa: E731
         text((0, 0), self.p.title)
         mode = str(self.ui_state.get("mode", "manual"))
-        mode = ("manual" if mode == "none" else mode)[:max(0, 20 - len(self.p.title))]
-        draw.text((128 - 6 * len(mode), 0), mode, font=self.font, fill=255)   # 6 px per char
+        mode = "manual" if mode == "none" else mode
+        room = 128 - draw.textlength(self.p.title, font=self.font) - 4
+        while mode and draw.textlength(mode, font=self.font) > room:
+            mode = mode[:-1]
+        draw.text((128 - draw.textlength(mode, font=self.font), 0), mode,
+                  font=self.font, fill=255)
         draw.line((0, 11, 127, 11), fill=255)
         if time.monotonic() < self.message_until:
             text((0, 16), self.message)

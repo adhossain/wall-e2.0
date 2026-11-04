@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import signal
 import threading
+import time
 
 import rclpy
 from rclpy.executors import MultiThreadedExecutor
@@ -18,6 +19,20 @@ from rclpy.signals import SignalHandlerOptions
 
 from . import server, ws_compat
 from .bridge import Bridge
+
+
+def _spin(executor, bridge) -> None:
+    """Spin, and come back after an unexpected error: one bad callback or a
+    handle race used to kill this thread for good, leaving the console with
+    no sensors while every node was still running."""
+    while rclpy.ok():
+        try:
+            executor.spin()
+        except Exception as exc:                # noqa: BLE001 -- keep the console alive
+            if not rclpy.ok():
+                break
+            bridge.get_logger().error(f"ROS executor error, carrying on: {exc!r}")
+            time.sleep(0.1)
 
 
 def main(args=None) -> None:
@@ -29,7 +44,7 @@ def main(args=None) -> None:
     bridge = Bridge()
     executor = MultiThreadedExecutor(num_threads=4)
     executor.add_node(bridge)
-    threading.Thread(target=executor.spin, name="ros", daemon=True).start()
+    threading.Thread(target=_spin, args=(executor, bridge), name="ros", daemon=True).start()
 
     server.bridge = bridge
     ws_compat.start_in_background(bridge)

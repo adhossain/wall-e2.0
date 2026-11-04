@@ -114,6 +114,23 @@ class WifiManager(threading.Thread):
                 return line.split(":", 1)[1]
         return ""
 
+    def networkd_status(self) -> tuple[bool, str]:
+        """(connected, ssid) from systemd-networkd, for Ubuntu server images
+        that use netplan + networkd instead of NetworkManager."""
+        ok, out = _run(["networkctl", "status", self.iface], timeout=10)
+        if not ok:
+            return False, ""
+        ssid = ""
+        connected = False
+        for line in out.splitlines():
+            key, _, value = line.strip().partition(": ")
+            if key == "Wi-Fi access point":
+                # "FutureTech (e4:fa:c4:ba:ec:64)" -- drop the BSSID
+                ssid = value.rsplit(" (", 1)[0].strip()
+            elif key == "State":
+                connected = value.startswith("routable")
+        return connected, ssid
+
     def is_connected(self) -> bool:
         """Associated with a network that is not our own AP."""
         ok, out = _run(["nmcli", "-t", "-f", "DEVICE,STATE,CONNECTION", "dev"], timeout=10)
@@ -282,8 +299,15 @@ class WifiManager(threading.Thread):
     # -- loop --------------------------------------------------------------
     def run(self) -> None:
         if not self.available:
-            self.detail = "nmcli not available; Wi-Fi fallback disabled"
-            log.info(self.detail)
+            log.info("nmcli not available; Wi-Fi fallback disabled, "
+                     "reporting the network from networkd")
+            while self._running:
+                connected, self.ssid = self.networkd_status()
+                self.mode = "client" if connected else "down"
+                self.detail = (f"connected to {self.ssid}" if connected and self.ssid
+                               else "connected" if connected else "no network")
+                self.detail += " (nmcli not available; AP fallback disabled)"
+                time.sleep(config.AP_CHECK_INTERVAL_S)
             return
         if not config.AP_FALLBACK_ENABLED:
             self.detail = "fallback disabled in config"

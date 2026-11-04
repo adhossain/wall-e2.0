@@ -30,7 +30,7 @@ sudo apt-get update
 sudo apt-get install -y --no-install-recommends \
     python3-smbus2 python3-lgpio python3-spidev python3-serial python3-pil \
     python3-numpy python3-opencv python3-flask python3-psutil python3-websockets \
-    python3-yaml i2c-tools openssl \
+    python3-yaml i2c-tools openssl espeak-ng python3-cffi python3-srt python3-tqdm \
     ros-jazzy-rplidar-ros ros-jazzy-laser-filters \
     ros-jazzy-cv-bridge ros-jazzy-rosbag2-storage-mcap python3-colcon-common-extensions
 ok "packages installed"

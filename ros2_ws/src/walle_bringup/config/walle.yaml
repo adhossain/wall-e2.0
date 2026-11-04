@@ -298,3 +298,24 @@ web:
       pause_camera: true           # camera at ~1 fps and not relayed while asleep
       sleep_camera_fps: 10         # used only with pause_camera: false; 0 = unchanged
       awake_camera_fps: 30
+    tts:                           # the robot's speaking voice (Claude mode's say)
+      engine: piper                # piper = natural offline voices; espeak = robot voice
+      piper_dir: ~/.local/share/piper
+      voice_en: en_US-lessac-medium   # also installed: en_US-amy-medium,
+                                      # en_GB-jenny_dioco-medium, en_US-hfc_female-medium
+      voice_bn: bn_BD-google-medium
+      bn_speaker: 12               # of 16 (0-15); 12 and 15 are clearly female voices
+      length_scale: 1.0            # > 1 speaks slower
+    voice:                         # "Hey WALL-E" on the robot's own mic (Claude mode on)
+      wake: true
+      vosk_dir: ~/.local/share/vosk   # python/ = unpacked vosk wheel, models/ = model folders
+      vosk_model: vosk-model-small-en-us-0.15
+      command_s: 8.0               # after the beep, how long to wait for the sentence
+    claude:                        # Autonomy > Claude mode (README: "Claude mode")
+      command: ""                  # "" = find Claude Code on PATH / ~/.local/bin / VS Code extension
+      model: sonnet                # opus thinks harder but answers slower
+      timeout_s: 300               # one request, then it is stopped
+      forget_s: 1800               # fresh conversation after this much quiet
+      max_drive_cm: 100            # longest single drive Claude may ask for
+      max_speed: 50                # throttle cap for Claude's drives, %
+      max_explore_s: 60

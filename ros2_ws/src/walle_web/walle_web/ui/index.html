@@ -170,6 +170,23 @@ details[open] > summary::before{content:"– ";}
 details .inner{padding-top:10px}
 .sensors{display:flex;gap:5px;align-items:center}
 
+/* Claude mode transcript */
+.claude-log{max-height:260px;overflow-y:auto;background:var(--panel-2);border:1px solid var(--rule);
+  border-radius:var(--radius);padding:7px 9px;font-size:12px;line-height:1.45}
+.claude-log:empty::before{content:"Ask WALL-E something below.";color:var(--muted)}
+.claude-log .you{color:var(--paper)}
+.claude-log .you::before{content:"you  ";color:var(--muted)}
+.claude-log .walle{color:var(--phosphor)}
+.claude-log .walle::before{content:"wall-e  ";color:var(--phosphor-dim)}
+.claude-log .tool,.claude-log .info{color:var(--muted);font-size:11px}
+.claude-log .tool::before{content:"→ "}
+.claude-log .error{color:var(--alarm)}
+.claude-ask{display:flex;gap:7px;margin-top:7px}
+.claude-ask input{flex:1;min-width:0}
+.claude-ask button{flex:0 0 auto}
+select{font:inherit;color:var(--paper);background:var(--panel-2);border:1px solid var(--rule);
+  border-radius:var(--radius);padding:8px}
+
 /* hardware check list */
 .hwrow{display:grid;grid-template-columns:auto 1fr;gap:9px;align-items:baseline;
   padding:4px 0;border-bottom:1px solid var(--rule);font-size:11.5px}
@@ -413,6 +430,31 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
         <div class="row" style="margin-top:7px">
           <button class="danger" data-tap="stopCV">End autonomy</button>
         </div>
+        <div class="row" style="margin-top:7px">
+          <button id="claudeToggle" title="Talk to WALL-E in plain words; Claude decides what to do">Claude mode</button>
+        </div>
+
+        <div id="claudeBox" hidden style="margin-top:9px">
+          <div class="claude-log" id="claudeLog" aria-live="polite"></div>
+          <div class="claude-ask">
+            <input type="text" id="claudeInput" autocomplete="off" spellcheck="false"
+                   placeholder="e.g. look left and tell me what you see">
+            <button id="claudeMic" title="Speak instead of typing" hidden>Mic</button>
+            <button id="claudeSend">Send</button>
+          </div>
+          <div class="grid3" style="margin-top:7px">
+            <select id="claudeLang" title="Language for the mic">
+              <option value="en-US">English</option>
+              <option value="bn-BD">বাংলা</option>
+            </select>
+            <button class="danger" data-tap="claudeStop">Stop</button>
+            <button data-tap="claudeNew">New chat</button>
+          </div>
+          <p class="note" id="claudeVoice"></p>
+          <p class="note">WALL-E decides how to do what you ask; its safety guards
+            still stop any unsafe move. Stop, End autonomy or any drive control
+            takes over at once.</p>
+        </div>
 
         <div id="followBox" hidden style="margin-top:9px">
           <p class="note" style="margin-top:0">
@@ -515,12 +557,12 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
           <button data-tap="mute">Silence</button>
         </div>
         <div class="row" style="margin-top:10px">
-          <button id="tankTalk">Tank Talk</button>
-          <button id="tankSpeaker">Tank Speaker</button>
+          <button id="tankTalk" title="Hear the robot's microphone on this device">Listen to robot</button>
+          <button id="tankSpeaker" title="Your voice comes out of the robot's speaker">Talk through robot</button>
         </div>
         <label class="note" style="display:block;margin-top:6px">
           <input type="checkbox" id="duplexMute">
-          Mute tank mic while talking
+          Mute the robot's mic while talking
         </label>
         <div class="slider">
           <span class="lbl">Volume</span>
@@ -734,6 +776,71 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
   document.querySelectorAll("[data-mode]").forEach((button) => {
     button.addEventListener("click", () => send(button.dataset.mode));
   });
+
+  /* ---------- Claude mode ---------- */
+  let claudeOn = false, claudeSeq = -1;
+  $("claudeToggle").addEventListener("click", () => send(claudeOn ? "claudeOff" : "claudeOn"));
+
+  async function claudeAsk(){
+    const prompt = $("claudeInput").value.trim();
+    if(!prompt) return;
+    $("claudeInput").value = "";
+    try{
+      const response = await fetch("/api/command", {method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({title: "claudeAsk", data: {prompt}})});
+      const result = await response.json();
+      if(result.status === "error"){ say(result.message); $("claudeInput").value = prompt; }
+    }catch(err){ say("Lost the link to the robot."); }
+  }
+  $("claudeSend").addEventListener("click", claudeAsk);
+  $("claudeInput").addEventListener("keydown", (e) => { if(e.key === "Enter") claudeAsk(); });
+
+  // Browser speech-to-text (Chrome, including on Android; needs HTTPS).
+  // Bangla works in Chrome as bn-BD. The words land in the box, then send.
+  const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if(Recognition){
+    $("claudeMic").hidden = false;
+    $("claudeMic").addEventListener("click", () => {
+      const rec = new Recognition();
+      rec.lang = $("claudeLang").value;
+      rec.interimResults = false;
+      $("claudeMic").classList.add("on");
+      rec.onresult = (e) => { $("claudeInput").value = e.results[0][0].transcript; claudeAsk(); };
+      rec.onerror = (e) => say("Mic: " + e.error);
+      rec.onend = () => $("claudeMic").classList.remove("on");
+      rec.start();
+    });
+  }
+
+  function showClaude(c){
+    if(!c) return;
+    claudeOn = !!c.enabled;
+    $("claudeToggle").classList.toggle("on", claudeOn);
+    $("claudeToggle").textContent = claudeOn ? (c.busy ? "Claude mode · working…" : "Claude mode · on")
+                                            : "Claude mode";
+    $("claudeBox").hidden = !claudeOn;
+    $("claudeSend").disabled = !!c.busy;
+    if(!c.available) $("claudeToggle").title = "Claude Code not found on the robot";
+    const v = c.voice || {};
+    $("claudeVoice").textContent = !v.enabled ? "" : ({
+      waiting: "Robot mic: say “Hey WALL-E”, wait for the beep, then speak (English).",
+      command: "Robot mic: listening…",
+      deaf: "Robot mic: paused while WALL-E talks or works.",
+      error: "Robot mic: " + (v.error || "not working"),
+    }[v.state] || "") + (v.heard && v.state !== "error" ? `  Last heard: “${v.heard}”` : "");
+    if(c.seq === claudeSeq) return;
+    claudeSeq = c.seq;
+    const box = $("claudeLog");
+    const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 30;
+    box.replaceChildren(...(c.log || []).map((entry) => {
+      const div = document.createElement("div");
+      div.className = entry.kind;
+      div.textContent = entry.text;
+      return div;
+    }));
+    if(atBottom) box.scrollTop = box.scrollHeight;
+  }
 
   /* ---------- sliders ---------- */
   function bindSlider(id, outId, build, live){
@@ -1347,7 +1454,7 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
               ? (camera.track_follow ? "locked · following" : "locked · watching")
               : "aim and press Lock centre, or tap the object");
       }
-      $("ovFps").textContent = camera.available ? `${camera.fps} fps` : "no camera";
+      $("ovFps").textContent = camera.available ? (camera.fps == null ? "video idle" : `${camera.fps} fps`) : "no camera";
       $("ovMode").textContent = "mode " + (data.mode === "none" ? "manual" : data.mode);
 
       const net = data.wifi || {};
@@ -1423,6 +1530,7 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
       document.querySelectorAll("[data-mode]").forEach((button) => {
         button.classList.toggle("on", button.dataset.mode === data.mode);
       });
+      showClaude(data.claude);
 
       $("meta").textContent = `${data.ip}  ·  RAM ${Math.round(data.ram)}%  ·  LEDs ${(data.leds||{}).mode||"?"}`;
       const power = data.power || {};
