@@ -21,6 +21,7 @@ served unchanged (bar the mapping download link).
 
 from __future__ import annotations
 
+import glob
 import json
 import math
 import socket
@@ -82,6 +83,21 @@ def cpu_temperature() -> float:
             return round(int(handle.read().strip()) / 1000.0, 1)
     except OSError:
         return 0.0
+
+
+def fan_state() -> dict:
+    """The heatsink fan, switched by the kernel's gpio-fan overlay (GPIO26,
+    on at 60 C). It shows up as a thermal cooling device; none = not set up."""
+    for device in glob.glob("/sys/class/thermal/cooling_device*"):
+        try:
+            with open(f"{device}/type", encoding="utf-8") as handle:
+                if "fan" not in handle.read():
+                    continue
+            with open(f"{device}/cur_state", encoding="utf-8") as handle:
+                return {"available": True, "on": int(handle.read().strip()) > 0}
+        except (OSError, ValueError):
+            continue
+    return {"available": False, "on": None}
 
 
 def _param(name: str, value) -> ParameterMsg:
@@ -745,6 +761,7 @@ class Bridge(SkillsMixin, Node):
             "wifi": self.wifi.status(),
             "claude": {**self.claude.status(), "job": self.job, "voice": self.listener.status()},
             "cpu_temp": cpu_temperature(),
+            "fan": fan_state(),
             "cpu": psutil.cpu_percent() if psutil else 0.0,
             "ram": psutil.virtual_memory().percent if psutil else 0.0,
             "last_event": self.last_event,

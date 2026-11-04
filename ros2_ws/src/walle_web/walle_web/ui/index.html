@@ -1410,6 +1410,9 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
               data.distance != null && data.distance < 15 ? "warn" : null);
       setCell("cSpeed", data.speed, "%");
       setCell("cTemp", (data.cpu_temp || 0).toFixed(1), "°C", data.cpu_temp > 75 ? "warn" : null);
+      const fan = data.fan || {};
+      $("cTemp").querySelector(".k").textContent =
+        fan.available ? `CPU temp · fan ${fan.on ? "on" : "off"}` : "CPU temp";
       setCell("cLoad", Math.round(data.cpu || 0), "%");
       const imu = data.imu || {};
       setCell("cTilt", imu.available ? imu.pitch.toFixed(1) : "—", imu.available ? "°" : "");

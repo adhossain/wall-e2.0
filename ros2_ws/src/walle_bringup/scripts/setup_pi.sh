@@ -51,6 +51,9 @@ ensure "dtparam=spi=on" "dtparam=spi=on"
 # One chip select and no MISO: frees BCM7 (CE1) for the left encoder's
 # channel B, and BCM9. Without it the encoder claim fails with "GPIO busy".
 ensure "dtoverlay=spi0-1cs,no_miso" "dtoverlay=spi0-1cs"
+# Heatsink fan on GPIO26 through an NPN low-side switch: the kernel turns it
+# on at 60 C and off about 10 C lower. The console shows its state.
+ensure "dtoverlay=gpio-fan,gpiopin=26,temp=60000" "dtoverlay=gpio-fan"
 
 step "Hardware groups for $USER_NAME"
 # On Ubuntu's Pi image /dev/gpiochip*, /dev/i2c-* and /dev/spidev* belong to
