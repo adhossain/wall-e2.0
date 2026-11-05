@@ -1,0 +1,255 @@
+<title>WALL-E Sensor Carrier</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Semi+Condensed:wght@500;600;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: a fab drawing sheet. The board is the hero; tables below it read like a drawing's notes. */
+:root {
+  --paper: #eef1ec;
+  --sheet: #f8faf6;
+  --ink: #16201a;
+  --muted: #5b6a60;
+  --rule: #c9d3cb;
+  --accent: #a8612a;          /* copper */
+  --mask: #0e4a33;            /* solder mask, same in both themes: it is the real board colour */
+  --mask-pour: #145c40;
+  --silk: #f2efe4;
+  --gold: #d9ab4a;
+  --drill: #0a2a1d;
+  --g-pwr5: #ff6b5a;
+  --g-pwr3: #ffad3b;
+  --g-i2c1: #5cc8ff;
+  --g-i2c2: #c58cff;
+  --g-uart: #38e0c3;
+  --g-ana: #9be15d;
+  --g-enc: #ffe066;
+  --g-son: #ff8fc7;
+  --g-ctl: #e8e8e8;
+  --font-display: "Barlow Semi Condensed", "Arial Narrow", sans-serif;
+  --font-body: "IBM Plex Sans", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --paper: #111613; --sheet: #172019; --ink: #e3e9e3; --muted: #94a397; --rule: #2c3a30;
+    --accent: #e0995c; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --paper: #111613; --sheet: #172019; --ink: #e3e9e3; --muted: #94a397; --rule: #2c3a30;
+  --accent: #e0995c; color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body {
+  background: var(--paper); color: var(--ink); font-family: var(--font-body); font-size: 15px;
+  line-height: 1.55; padding-block: 28px 56px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+}
+.wrap { max-width: 1080px; margin: 0 auto; display: grid; gap: 28px; }
+header { display: grid; gap: 6px; }
+.eyebrow { font-family: var(--font-mono); font-size: 12px; letter-spacing: .12em; text-transform: uppercase; color: var(--accent); }
+h1 { font-family: var(--font-display); font-weight: 700; font-size: clamp(30px, 5vw, 44px); line-height: 1.05; margin: 0; text-wrap: balance; }
+h2 { font-family: var(--font-display); font-weight: 600; font-size: 22px; margin: 0 0 10px; letter-spacing: .01em; }
+.lede { color: var(--muted); max-width: 68ch; margin: 0; }
+.specs { display: flex; flex-wrap: wrap; gap: 8px 18px; font-family: var(--font-mono); font-size: 13px; color: var(--muted); margin-top: 6px; }
+.specs b { color: var(--ink); font-weight: 500; }
+section { background: var(--sheet); border: 1px solid var(--rule); border-radius: 6px; padding: 20px; min-width: 0; }
+.boardbar { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+.seg { display: inline-flex; border: 1px solid var(--rule); border-radius: 5px; overflow: hidden; }
+.seg button { font: 500 13px var(--font-body); background: transparent; color: var(--ink); border: 0; padding: 7px 12px; cursor: pointer; }
+.seg button + button { border-left: 1px solid var(--rule); }
+.seg button[aria-pressed="true"] { background: var(--ink); color: var(--sheet); }
+.seg button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.hint { font-size: 13px; color: var(--muted); }
+.boardbox { overflow-x: auto; border-radius: 6px; background: #0b1a12; padding: 10px; }
+#board { display: block; width: 100%; min-width: 640px; height: auto; }
+.board { fill: var(--mask); }
+.pour { fill: var(--mask-pour); }
+.pour-cut { fill: var(--mask); }
+.thermal circle { fill: var(--mask); }
+.thermal path { stroke: var(--mask-pour); stroke-width: .5; }
+.outline { fill: none; stroke: var(--silk); stroke-width: .22; }
+.outline.dash { stroke-dasharray: .8 .6; opacity: .7; }
+.silk { fill: var(--silk); font-family: var(--font-mono); }
+.silk.pin { font-size: 1.15px; }
+.silk.ref { font-size: 1.55px; font-weight: 500; }
+.silk.big { font-size: 2.1px; font-weight: 500; }
+.silk.tiny { font-size: 1.1px; opacity: .8; }
+.silk.title { font-size: 1.5px; font-weight: 500; letter-spacing: .08em; }
+.mhole { fill: #0b1a12; stroke: var(--gold); stroke-width: .6; }
+.pad { fill: var(--gold); cursor: pointer; }
+.pad.gnd { fill: #b9c4bb; }
+.pad.nc { fill: #6f7c72; }
+.drill { fill: var(--drill); pointer-events: none; }
+.rat { stroke-width: .28; stroke-linecap: round; opacity: .85; }
+.g-pwr5 { stroke: var(--g-pwr5); stroke-width: .5; } .g-pwr3 { stroke: var(--g-pwr3); stroke-width: .5; }
+.g-i2c1 { stroke: var(--g-i2c1); } .g-i2c2 { stroke: var(--g-i2c2); } .g-uart { stroke: var(--g-uart); }
+.g-ana { stroke: var(--g-ana); } .g-enc { stroke: var(--g-enc); } .g-son { stroke: var(--g-son); } .g-ctl, .g-misc { stroke: var(--g-ctl); }
+#board.dim .rat { opacity: .12; }
+#board.dim .rat.on { opacity: 1; stroke-width: .6; }
+#board.dim .pad.on { fill: #fff; }
+[data-view="bottom"] .layer-rats, [data-view="bottom"] .layer-silk { display: none; }
+[data-view="bottom"] .pad:not(.gnd) { fill: #6f7c72; }
+[data-view="top"] .layer-bottom { display: none; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 12px; font-size: 13px; color: var(--muted); }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.legend i { width: 18px; height: 3px; border-radius: 2px; display: inline-block; }
+.grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 28px; }
+.tablebox { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 14px; }
+th { text-align: left; font: 600 12px var(--font-body); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); padding: 6px 10px; border-bottom: 1px solid var(--rule); }
+td { padding: 8px 10px; border-bottom: 1px solid var(--rule); vertical-align: top; }
+td.ref { font-family: var(--font-mono); font-weight: 500; white-space: nowrap; color: var(--accent); }
+td.pins { min-width: 230px; }
+.pin { display: inline-flex; align-items: baseline; gap: 4px; font-family: var(--font-mono); font-size: 13px; margin: 0 10px 2px 0; cursor: pointer; border-radius: 3px; padding: 0 3px; }
+.pin i { font-style: normal; color: var(--muted); font-size: 11px; }
+.pin.on { background: var(--accent); color: var(--sheet); }
+.pin.on i { color: var(--sheet); }
+.num { font-family: var(--font-mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+ul.notes { margin: 0; padding-left: 20px; display: grid; gap: 8px; max-width: 75ch; }
+ul.notes b { font-weight: 600; }
+.warn { border-left: 3px solid var(--accent); padding: 2px 0 2px 12px; }
+@media (prefers-reduced-motion: no-preference) { .rat, .pad, .pin { transition: opacity .15s, fill .15s, background .15s; } }
+</style>
+
+<div class="wrap">
+  <header>
+    <div class="eyebrow">WALL-E 2.0 · ESP32 sensor board</div>
+    <h1>WALL-E Sensor Carrier</h1>
+    <p class="lede">A two-layer carrier for the ESP32 DevKit V1 and the ADS1115 module, with a polarised header for every sensor and the voltage dividers built in. This is the placement and the connection list, ready to route in EasyEDA or KiCad.</p>
+    <div class="specs"><span><b>100 × 80 mm</b> board</span><span><b>2 layers</b>, 1.6 mm FR-4</span><span><b>all through-hole</b></span><span><b>27</b> nets · <b>58</b> connections</span></div>
+  </header>
+
+  <section aria-labelledby="h-board">
+    <div class="boardbar">
+      <h2 id="h-board" style="margin:0">Board, top view</h2>
+      <div class="seg" role="group" aria-label="Layer">
+        <button id="v-all" aria-pressed="true" data-view="all">Both layers</button>
+        <button id="v-top" aria-pressed="false" data-view="top">Top: parts and connections</button>
+        <button id="v-bot" aria-pressed="false" data-view="bottom">Bottom: ground plane</button>
+      </div>
+    </div>
+    <div class="boardbox" id="boardbox" data-view="all">%%SVG%%</div>
+    <div class="legend">
+      <span><i style="background:var(--g-pwr5)"></i>5 V</span>
+      <span><i style="background:var(--g-pwr3)"></i>3.3 V</span>
+      <span><i style="background:var(--g-i2c1)"></i>I2C bus 1</span>
+      <span><i style="background:var(--g-i2c2)"></i>I2C bus 2 (bumper ToF + HuskyLens)</span>
+      <span><i style="background:var(--g-uart)"></i>serial to Pi</span>
+      <span><i style="background:var(--g-ana)"></i>analog / ADS1115</span>
+      <span><i style="background:var(--g-enc)"></i>encoders</span>
+      <span><i style="background:var(--g-son)"></i>sonars</span>
+      <span><i style="background:var(--g-ctl)"></i>ToF XSHUT</span>
+      <span><i style="background:#b9c4bb"></i>grey pads: GND, to the bottom plane</span>
+    </div>
+    <p class="hint" style="margin:10px 0 0">Tap or hover a pad, or a pin in the table below, to light up everything on the same net. Lines are straight "ratsnest" connections, not final tracks.</p>
+  </section>
+
+  <div class="grid2">
+    <section aria-labelledby="h-layers">
+      <h2 id="h-layers">Layer plan</h2>
+      <ul class="notes">
+        <li><b>Top:</b> every signal and both power rails.</li>
+        <li><b>Bottom:</b> one solid GND pour. Grey pads join it with thermal spokes. Use the bottom only for short hops where two top tracks would cross.</li>
+        <li><b>Keep the area under the ESP32's antenna clear</b> of copper on both layers (dashed box).</li>
+      </ul>
+      <div class="tablebox" style="margin-top:14px">
+        <table>
+          <thead><tr><th>Track</th><th>Width</th></tr></thead>
+          <tbody>
+            <tr><td>5 V from J1 to VIN, sonars, ACS712, J11</td><td class="num">1.0 mm</td></tr>
+            <tr><td>3.3 V from the ESP32 3V3 pin</td><td class="num">0.8 mm</td></tr>
+            <tr><td>Signals (I2C, encoders, sonars, serial)</td><td class="num">0.3 mm</td></tr>
+            <tr><td>Clearance</td><td class="num">0.25 mm</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+    <section aria-labelledby="h-order">
+      <h2 id="h-order">Before you order</h2>
+      <ul class="notes">
+        <li class="warn"><b>Measure your DevKit.</b> Most 30-pin DOIT boards have their pin rows 22.86 mm (0.9") apart, as drawn. Some clones are 25.4 mm. Set U1's header spacing to yours.</li>
+        <li><b>Use JST-XH connectors</b> (2.5 mm, polarised) for the sensor headers. They don't shake loose and can't go in backwards. Plain 2.54 mm pin headers fit the same holes.</li>
+        <li><b>Route it in EasyEDA or KiCad.</b> Place parts at the positions shown, then run the autorouter with the widths in the table and a bottom GND pour. The design-rule check catches any clashes.</li>
+        <li><b>Flash over USB.</b> The USB socket faces the board edge. The 30-pin DevKit doesn't bring GPIO0 to its header, so it can't be flashed through J1.</li>
+        <li><b>Test the ACS712 before plugging it into J12:</b> about 2.5 V on OUT with no current. It once had its supply reversed.</li>
+      </ul>
+    </section>
+  </div>
+
+  <section aria-labelledby="h-headers">
+    <h2 id="h-headers">Headers, pin 1 first</h2>
+    <div class="tablebox">
+      <table>
+        <thead><tr><th>Ref</th><th>Pins</th><th>Goes to</th></tr></thead>
+        <tbody>%%ROWS%%</tbody>
+      </table>
+    </div>
+  </section>
+
+  <section aria-labelledby="h-bom">
+    <h2 id="h-bom">Parts list</h2>
+    <div class="tablebox">
+      <table>
+        <thead><tr><th>Ref</th><th>Part</th><th>Qty</th><th>Note</th></tr></thead>
+        <tbody>
+          <tr><td class="ref">U1</td><td>ESP32 DevKit V1 (30-pin) on 2 × 15-way female headers</td><td class="num">1</td><td>removable</td></tr>
+          <tr><td class="ref">U2</td><td>ADS1115 module on a 10-way female header</td><td class="num">1</td><td>ADDR to GND on the board: 0x48</td></tr>
+          <tr><td class="ref">J1</td><td>4-way header</td><td class="num">1</td><td>to the Pi: 5V, GND, TX, RX</td></tr>
+          <tr><td class="ref">J4, J5, J7, J10</td><td>4-way JST-XH</td><td class="num">4</td><td>encoders, OLED, INA219 (the IMU stays on the Pi HAT)</td></tr>
+          <tr><td class="ref">J2, J3</td><td>4-way JST-XH</td><td class="num">2</td><td>sonars</td></tr>
+          <tr><td class="ref">J8, J9</td><td>5-way JST-XH</td><td class="num">2</td><td>ToF front/rear</td></tr>
+          <tr><td class="ref">J11</td><td>7-way JST-XH</td><td class="num">1</td><td>head cable: both I2C buses + 5V, 3V3, GND</td></tr>
+          <tr><td class="ref">J12, J13</td><td>3-way JST-XH</td><td class="num">2</td><td>ACS712, cliff sensor</td></tr>
+          <tr><td class="ref">J14</td><td>2-way screw terminal or JST-XH</td><td class="num">1</td><td>battery sense</td></tr>
+          <tr><td class="ref">JP1</td><td>3-pin header + jumper cap</td><td class="num">1</td><td>cliff sensor 5 V / 3.3 V</td></tr>
+          <tr><td class="ref">R1</td><td>4 kΩ ¼ W (3.9k + 100 Ω, or keep your measured 4k)</td><td class="num">1</td><td>battery divider top</td></tr>
+          <tr><td class="ref">R2, R5, R7</td><td>1 kΩ ¼ W</td><td class="num">3</td><td>battery divider bottom, sonar echo series</td></tr>
+          <tr><td class="ref">R6, R8</td><td>2 kΩ ¼ W</td><td class="num">2</td><td>sonar echo to GND</td></tr>
+          <tr><td class="ref">R3</td><td>10 kΩ ¼ W</td><td class="num">1</td><td>ACS712 divider top</td></tr>
+          <tr><td class="ref">R4</td><td>20 kΩ ¼ W</td><td class="num">1</td><td>ACS712 divider bottom</td></tr>
+          <tr><td class="ref">C1</td><td>100 µF 16 V electrolytic</td><td class="num">1</td><td>5 V input</td></tr>
+          <tr><td class="ref">C2</td><td>10 µF 16 V electrolytic</td><td class="num">1</td><td>3.3 V rail</td></tr>
+          <tr><td class="ref">C3</td><td>100 nF ceramic</td><td class="num">1</td><td>at the ADS1115</td></tr>
+          <tr><td class="ref">H1–H4</td><td>M3 mounting holes</td><td class="num">4</td><td>3.2 mm drill</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+</div>
+
+<script>
+(() => {
+  const box = document.getElementById("boardbox");
+  const svg = document.getElementById("board");
+  document.querySelectorAll(".seg button").forEach((b) => b.addEventListener("click", () => {
+    document.querySelectorAll(".seg button").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
+    box.dataset.view = b.dataset.view;
+    try { localStorage.setItem("carrier-view", b.dataset.view); } catch (e) {}
+  }));
+  try {
+    const v = localStorage.getItem("carrier-view");
+    const b = v && document.querySelector(`.seg button[data-view="${v}"]`);
+    if (b) b.click();
+  } catch (e) {}
+  let pinned = null;
+  function light(net) {
+    const els = document.querySelectorAll("[data-net]");
+    els.forEach((el) => el.classList.toggle("on", !!net && el.dataset.net === net));
+    svg.classList.toggle("dim", !!net && net !== "GND" && !net.startsWith("nc:"));
+  }
+  const pick = (e) => {
+    const t = e.target.closest("[data-net]");
+    return t ? t.dataset.net : null;
+  };
+  document.addEventListener("pointerover", (e) => { if (!pinned) { const n = pick(e); if (n) light(n); } });
+  document.addEventListener("pointerout", (e) => { if (!pinned && pick(e)) light(null); });
+  document.addEventListener("click", (e) => {
+    const n = pick(e);
+    if (!n) { pinned = null; light(null); return; }
+    pinned = pinned === n ? null : n;
+    light(pinned);
+  });
+})();
+</script>

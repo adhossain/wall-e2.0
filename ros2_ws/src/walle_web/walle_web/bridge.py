@@ -837,7 +837,8 @@ class Bridge(SkillsMixin, Node):
             item("Lidar", lidar.get("available"),
                  lidar.get("fault") or (f"{lidar.get('rate_hz')} Hz" if lidar
                                         else "lidar node not running")),
-            item("Camera", vision.get("available"), vision.get("error") or f"{vision.get('fps')} fps"),
+            item("Camera", vision.get("available"), vision.get("error") or (
+                "running (video idle)" if vision.get("fps") is None else f"{vision.get('fps')} fps")),
             item("WS2812 lights", leds.get("available"), leds.get("error") or leds.get("mode")
                  or "leds node not running"),
             item("IR receiver", ir.get("available"), ir.get("error") or ("ready" if ir
