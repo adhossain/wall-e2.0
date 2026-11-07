@@ -9,6 +9,12 @@ Fails soft: unplugged, wrong port or no permission leaves `available` False
 with a reason in `fault`, and the thread keeps retrying, so plugging the
 lidar in later brings it up without a restart.
 
+Other USB serial devices (the ESP32 while it is plugged in for flashing) are
+left alone: a port that another program has locked is skipped, and a port
+that doesn't answer like a lidar is remembered and not probed again until a
+USB serial device is plugged in or removed. The lidar is identified before
+DTR is touched, because on an ESP32 board DTR low holds the chip in reset.
+
 Angles here are the sensor's own: degrees, CLOCKWISE seen from above, 0 at
 the C1's zero mark. The node converts to the ROS convention.
 """
@@ -17,6 +23,7 @@ from __future__ import annotations
 
 import glob
 import logging
+import os
 import threading
 import time
 
@@ -96,6 +103,8 @@ class Lidar(threading.Thread):
         self._running = True
         self.paused = False
         self._ser = None
+        self._not_lidar: set[str] = set()   # ports that answered unlike a lidar
+        self._seen: frozenset[str] = frozenset()
 
     def pause(self) -> None:
         """Stop scanning and the motor (it is most of the lidar's power)."""
@@ -104,14 +113,20 @@ class Lidar(threading.Thread):
     def resume(self) -> None:
         self.paused = False
 
-    def _find_port(self) -> str | None:
+    def _candidates(self) -> list[str]:
         if self.wanted_port:
-            return self.wanted_port
+            return [self.wanted_port]
+        ports: list[str] = []
         for pattern in ("/dev/serial/by-id/*", "/dev/ttyUSB*"):
-            found = sorted(glob.glob(pattern))
-            if found:
-                return found[0]
-        return None
+            for path in sorted(glob.glob(pattern)):
+                real = os.path.realpath(path)
+                if real not in ports:
+                    ports.append(real)
+        now = frozenset(ports)
+        if now != self._seen:          # something plugged or unplugged: forget
+            self._seen = now
+            self._not_lidar.clear()
+        return [p for p in ports if p not in self._not_lidar]
 
     def _send(self, cmd: int, payload: bytes = b"") -> None:
         if payload:
@@ -153,26 +168,44 @@ class Lidar(threading.Thread):
         except ImportError:
             self.fault = "pyserial missing: sudo apt install python3-serial"
             return False
-        port = self._find_port()
-        if not port:
+        ports = self._candidates()
+        if not ports:
             self.fault = "no lidar found on USB (/dev/ttyUSB*)"
             return False
+        for port in ports:
+            if self._try_port(serial, port):
+                return True
+        return False
+
+    def _try_port(self, serial, port: str) -> bool:
         try:
-            self._ser = serial.Serial(port, BAUD, timeout=0.05)
+            # exclusive: fails if another program (esp.sh flashing) holds the lock
+            self._ser = serial.Serial(port, BAUD, timeout=0.05, exclusive=True)
         except Exception as exc:
             text = str(exc)
             if "Permission denied" in text:
                 text += " -- add the user to the dialout group"
             self.fault = f"cannot open {port}: {text}"
+            self._ser = None
+            return False
+        self.port = port
+        self._stop_scan()
+        info = {}
+        data = None
+        for _ in range(3):
+            data = self._request(CMD_GET_INFO, 20)
+            if data:
+                break
+        if not data and not self.wanted_port:
+            log.info("lidar: %s doesn't answer like a lidar, leaving it alone", port)
+            self._not_lidar.add(port)
+            self.fault = "no lidar found on USB (other serial devices skipped)"
+            self._close()
             return False
         try:
             self._ser.dtr = False
         except Exception:
             pass
-        self.port = port
-        self._stop_scan()
-        info = {}
-        data = self._request(CMD_GET_INFO, 20)
         if data:
             info["model"] = f"0x{data[0]:02X}"
             info["firmware"] = f"{data[2]}.{data[1]:02d}"

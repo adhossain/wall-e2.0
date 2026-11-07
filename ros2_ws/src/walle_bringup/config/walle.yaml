@@ -45,12 +45,15 @@ base:
     track_m: 0.12                  # MEASURED 2026-10-27
     encoder:
       enabled: true
-      left_pins: [4, 7]            # MEASURED. BCM7 needs dtoverlay=spi0-1cs,no_miso
-      right_pins: [19, 13]         # MEASURED
+      source: esp32                # counted by the ESP32 sensor board (left D25/D26, right D32/D33)
+      left_pins: [4, 7]            # source: gpio only (old Pi wiring)
+      right_pins: [19, 13]
       left_invert: false
       right_invert: false
-      counts_per_m_left: 2766.0    # MEASURED under power, 3 runs, 1.0% spread
-      counts_per_m_right: 2756.0   # MEASURED under power, 3 runs, 1.4% spread
+      # MEASURED on the Pi's x4 decode (3 runs, ~1% spread). The ESP32 also decodes
+      # x4 and hand spins gave ~520-630 counts per wheel turn: re-measure (REDO).
+      counts_per_m_left: 2766.0
+      counts_per_m_right: 2756.0
       speed_window_s: 0.25
     wheel_radius_m: 0.0341         # MEASURED rolling radius (590 counts/rev, 0.214 m/rev)
     odom:
@@ -134,28 +137,45 @@ imu:
 
 power:
   ros__parameters:
+    # The ADS1115 is on the ESP32 sensor board now (A0 battery, A1 current,
+    # A2 cliff), read through the esp32 node. ads1115 = a chip on the Pi's I2C.
+    adc_type: esp32
     i2c_bus: 1
-    adc_type: ads1115              # external ADS1115; the HAT's ADS7830 is dead
-    address: 72                    # 0x48
+    address: 72                    # 0x48, local chips only
     battery:
       channel: 0
-      divider_top: 4000.0          # MEASURED: 4k/1k, NOT the schematic's 3k/1k
-      divider_bottom: 1000.0
-      calibration: 1.0266667       # 7.70 / 7.50, against a meter at the terminals
+      divider_top: 30000.0         # "Voltage Sensor" module: 30k/7.5k (x5) on the raw pack
+      divider_bottom: 7500.0
+      calibration: 1.0             # REDO: compare with a meter at the terminals
       full_v: 7.7                  # LOADED full: this pack sags 0.4 V on switch-on
       empty_v: 6.0
       warn_v: 6.4
       poll_s: 2.0
     cliff:
       enabled: true
-      channel: 1
+      channel: 2
       threshold_v: 0.86            # REDO: depends on the beam path. walle_tools cliff_cal
       confirm_samples: 4
       max_plausible_v: 1.70
       noise_limit_fraction: 0.10
-      min_battery_v: 7.00          # below this the guard switches OFF (owner's choice)
-      restore_battery_v: 7.20
+      # The cliff sensor now runs off the ESP32's 5 V buck, not the sagging
+      # Pi rail, so a low pack no longer corrupts it. The guard only switches
+      # OFF where the buck itself would drop out.
+      min_battery_v: 6.00
+      restore_battery_v: 6.20
+    current:
+      channel: 1                   # ACS712ELC-30A via 10k/10k: zero 1.25 V, 33 mV/A at the pin
 
+# Sensor board link. Pi /dev/ttyS0 (GPIO14/15) <-> ESP32 D23/D14.
+esp32:
+  ros__parameters:
+    port: /dev/ttyS0
+    baud: 115200
+    tof:
+      max_m: 4.0                   # VL53L1X long mode
+      field_of_view_deg: 27.0
+
+# Retired: the HC-SR04s were removed 2026-11-07 (the esp32 node publishes the ranges).
 sonar:
   ros__parameters:
     front:
@@ -188,7 +208,10 @@ gimbal:
 
 lidar:
   ros__parameters:
-    port: ""                       # blank: first /dev/serial/by-id or /dev/ttyUSB*
+    # Pinned to the C1's own USB chip. Left blank, the driver probes every USB
+    # serial port, and opening the ESP32's port resets it into its bootloader
+    # (silent until reset again). Blank = probe: only with nothing else on USB.
+    port: /dev/serial/by-id/usb-Silicon_Labs_CP2102N_USB_to_UART_Bridge_Controller_ae4ac394d96ff01198118f301045c30f-if00-port0
     frame_id: laser
     bins: 720
     range_max: 12.0
@@ -219,9 +242,10 @@ ir_remote:
 
 oled:
   ros__parameters:
-    address: 60                    # 0x3C
+    transport: esp32               # the panel is on the ESP32 board's I2C bus 1
+    address: 60                    # 0x3C (transport i2c only)
     controller: sh1106             # random noise on screen = wrong controller
-    rotate_180: true               # panel is mounted upside down
+    rotate_180: false              # the ESP32 flips it for the upside-down mounting
     title: WALL-E 2.0
 
 behaviours:

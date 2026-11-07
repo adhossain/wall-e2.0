@@ -10,15 +10,15 @@ positional). This README assumes you have.
 
 ## Setup
 
-On a fresh Pi, install ROS 2 Jazzy and the camera first:
-`camera/setup_camera.sh` (what it does and why: `docs/ros2-camera-setup.md`).
-Then:
+**Fresh Pi, ESP32 and Pi Zero, start to finish: [docs/INSTALL.md](docs/INSTALL.md)**
+(parts, wiring, install, flashing, calibration, troubleshooting). In short:
 
 ```bash
-cd ~/wall-e/ros2_ws
-src/walle_bringup/scripts/setup_pi.sh      # apt, boot config, groups, netplan, build, service
-sudo reboot                                # if it says so
-sudo systemctl start walle
+git clone --recurse-submodules https://github.com/adhossain/wall-e2.0.git ~/wall-e
+~/wall-e/ros2_ws/camera/setup_camera.sh                  # ROS 2 Jazzy + Pi libcamera fork
+~/wall-e/ros2_ws/src/walle_bringup/scripts/setup_pi.sh   # everything else, incl. ESP32 toolchain
+sudo reboot
+~/wall-e/firmware/esp32/esp.sh flash walle               # ESP32 on USB
 journalctl -u walle -f
 ```
 
@@ -30,13 +30,11 @@ source /opt/ros/jazzy/setup.bash && source install/setup.bash
 ros2 launch walle_bringup robot.launch.py            # lidar_driver:=rplidar, web:=false, ...
 ```
 
-**This Pi already runs `wall-e-camera.service`** (camera_ros from
-`~/ros2_ws`), which owns the camera and publishes `/camera/image_raw`. The
-launch file uses that stream and does not start a second camera_ros
-(`start_camera:=false`, the default). On a robot without that service, pass
-`start_camera:=true` -- with a camera_ros built from source against the
-Raspberry Pi libcamera fork, as in `~/ros2_ws` (`camera/setup_camera.sh`
-builds it). Do NOT `apt install
+The camera runs as its own service, `wall-e-camera.service`
+(`ros2 launch walle_bringup camera.launch.py`, camera_ros built in this
+workspace from the `src/camera_ros` submodule), so video survives robot
+restarts. The robot launch uses its stream and does not start a second
+camera_ros (`start_camera:=false`, the default). Do NOT `apt install
 ros-jazzy-camera-ros`: it brings ros-jazzy-libcamera, whose upstream
 libcamera.so.0.7 shadows the Pi fork and crashes camera_ros on start-up.
 
@@ -45,7 +43,7 @@ libcamera.so.0.7 shadows the Pi fork and crashes camera_ros on start-up.
 | Package | What |
 |---|---|
 | `walle_interfaces` | `DriveCommand`, `GimbalCommand`, `CliffState` |
-| `walle_hardware` | one node per device, plus the drivers ported from `hal/` |
+| `walle_hardware` | one node per device, plus the drivers ported from `hal/`; `esp32` owns the ESP32 sensor board link |
 | `walle_behaviors` | `behaviours` (avoid / keepDistance / steady), `vision` (camera modes, night vision), `scan_filter` (lidar self mask) |
 | `walle_web` | the old control pages and `/api`, bridged onto ROS; audio, Wi-Fi, `:8888` protocol, mapping |
 | `walle_bringup` | launch file, `config/walle.yaml`, URDF, systemd unit, setup script, netplan |
@@ -81,7 +79,8 @@ bridge or behaviour stops the car.
 | `/imu/data` | sensor_msgs/Imu | imu (already in body axes: +z yaw = left) |
 | `/battery` | sensor_msgs/BatteryState | power |
 | `/cliff/state` | walle_interfaces/CliffState | power |
-| `/range/front`, `/range/rear` | sensor_msgs/Range (+inf no echo, NaN fault) | sonar |
+| `/range/front`, `/range/rear`, `/range/head` | sensor_msgs/Range (+inf no echo, NaN fault) | esp32 (VL53L1X ToFs) |
+| `/esp32/encoders`, `/esp32/cliff_v`, `/esp32/analog` | std_msgs arrays | esp32 → base, power |
 | `/scan` → `/scan_filtered` | sensor_msgs/LaserScan | lidar → scan_filter |
 | `/camera/image_raw` → `/vision/image/compressed` | Image → JPEG | camera_ros → vision |
 | `/<node>/status` | std_msgs/String JSON | every node (what the console shows) |

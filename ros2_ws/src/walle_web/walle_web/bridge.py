@@ -54,7 +54,7 @@ try:
 except ImportError:  # pragma: no cover
     psutil = None
 
-STATUS_NODES = ("base", "imu", "power", "sonar", "gimbal", "lidar", "leds", "buzzer",
+STATUS_NODES = ("base", "imu", "power", "sonar", "esp32", "gimbal", "lidar", "leds", "buzzer",
                 "ir_remote", "oled", "behaviours", "vision", "scan_filter")
 STATUS_STALE_S = 5.0
 # camera_ros FrameDurationLimits tops out at 1040311 us: about one frame a
@@ -794,7 +794,7 @@ class Bridge(SkillsMixin, Node):
 
         base = self.node_status("base")
         power = self.node_status("power")
-        sonar = self.node_status("sonar")
+        esp = self.node_status("esp32")
         lidar = self.node_status("lidar")
         vision = self._camera_status(self.node_status("vision"))
         imu = self.node_status("imu")
@@ -806,15 +806,29 @@ class Bridge(SkillsMixin, Node):
         battery = power.get("battery", {})
         cliff = power.get("cliff", {})
         steering = base.get("steering", {})
+        devices = esp.get("devices") or {}
+        esp_missing = ("not found by the ESP32" if esp.get("link_up")
+                       else "ESP32 board not connected" if esp else "esp32 node not running")
         items = [
             item("PCA9685 servo/motor driver", pwm.get("available"),
                  pwm.get("error") or ("0x5F" if pwm else "base node not running")),
             item("IMU (MPU6050)", imu.get("available"), imu.get("error")
                  or (f"pitch {imu.get('pitch')} roll {imu.get('roll')}" if imu
                      else "imu node not running")),
-            item("Battery ADC", battery.get("available"),
-                 f"{battery.get('voltage')} V ({battery.get('percent')}%)" if battery
-                 else "power node not running"),
+            item("ESP32 sensor board", esp.get("link_up"),
+                 (f"fw {esp.get('firmware')}, up {esp.get('uptime_s')} s, "
+                  f"{(esp.get('rates_hz') or {}).get('S')} Hz on {esp.get('port')}")
+                 if esp.get("link_up") else (esp.get("error") or "no frames from the board")
+                 if esp else "esp32 node not running"),
+            item("ADC (ADS1115 on ESP32)", devices.get("ads"),
+                 "found" if devices.get("ads") else esp_missing),
+            item("Battery voltage", battery.get("present"),
+                 f"{battery.get('voltage')} V ({battery.get('percent')}%)" if battery.get("present")
+                 else "no reading" if battery else "power node not running"),
+            item("Current sensor (ACS712)", battery.get("current_a") is not None,
+                 (f"{battery.get('current_a')} A, "
+                  + {True: "charging", False: "discharging"}.get(battery.get("charging"), "unknown"))
+                 if battery.get("current_a") is not None else "no reading"),
             item("Wheel encoders", enc.get("available"),
                  "; ".join(f"{k}: {v}" for k, v in (enc.get("blocked") or {}).items())
                  or (f"L {enc['counts']['left']}  R {enc['counts']['right']} counts"
@@ -828,11 +842,18 @@ class Bridge(SkillsMixin, Node):
                  else (cliff.get("fault") or f"{cliff.get('voltage')} V") if cliff
                  else "power node not running"),
         ]
-        for which in ("front", "rear"):
-            side = sonar.get(which, {})
-            items.append(item(f"{which.title()} sonar", side.get("healthy"),
-                              side.get("fault") or (f"{side.get('distance')} cm" if side
-                                                    else "sonar node not running")))
+        tofs = esp.get("tof", {})
+        for which, label in (("front", "Front ToF (VL53L1X)"), ("rear", "Rear ToF (VL53L1X)"),
+                             ("head", "Head ToF (VL53L1X)")):
+            side = tofs.get(which, {})
+            found = devices.get(f"tof_{which}")
+            # "no echo" is a working sensor looking at open space
+            ok = found and (side.get("healthy") or side.get("fault", "").startswith("no echo"))
+            detail = (esp_missing if not found else side.get("fault")
+                      or f"{side.get('distance', 0):.0f} cm")
+            items.append(item(label, ok, detail))
+        items.append(item("HuskyLens", devices.get("huskylens"),
+                          "answers on I2C 0x32" if devices.get("huskylens") else esp_missing))
         items += [
             item("Lidar", lidar.get("available"),
                  lidar.get("fault") or (f"{lidar.get('rate_hz')} Hz" if lidar
@@ -843,8 +864,9 @@ class Bridge(SkillsMixin, Node):
                  or "leds node not running"),
             item("IR receiver", ir.get("available"), ir.get("error") or ("ready" if ir
                                                                          else "ir node not running")),
-            item("OLED panel", oled.get("available"), oled.get("error") or oled.get("controller")
-                 or "oled node not running"),
+            item("OLED panel", oled.get("available") and devices.get("oled", True),
+                 (esp_missing if devices.get("oled") is False else None) or oled.get("error")
+                 or oled.get("controller") or "oled node not running"),
         ]
         from .audio import link as audio_link
         health = audio_link().health()

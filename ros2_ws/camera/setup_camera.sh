@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 #
-# One-time setup of ROS 2 Jazzy and the Pi camera (OV5647) on a Raspberry Pi 4
-# running Ubuntu 24.04. Safe to run more than once. Run as your normal user,
-# NOT with sudo. See ../docs/ros2-camera-setup.md for what each step is for.
+# Step 1 of 2 on a fresh Raspberry Pi 4 running Ubuntu 24.04: ROS 2 Jazzy and
+# the Raspberry Pi libcamera fork. Safe to run more than once. Run as your
+# normal user, NOT with sudo. Step 2 is src/walle_bringup/scripts/setup_pi.sh,
+# which builds camera_ros (a git submodule in this workspace) against this
+# libcamera and installs wall-e-camera.service.
+# Why each step: ../docs/ros2-camera-setup.md. Everything: ../docs/INSTALL.md.
 #
 #   1. apt sources (noble-updates, ROS 2)
 #   2. ROS 2 Jazzy
 #   3. Raspberry Pi libcamera fork, built from source into /usr/local
 #   4. video group for your user
-#   5. camera workspace (~/ros2_ws): camera_ros (patched) + wall_e_bringup
-#   6. wall-e-camera.service
 #
 #   FORCE_LIBCAMERA=1 ./setup_camera.sh    rebuild libcamera even if installed
-#   CAMERA_WS=/path ./setup_camera.sh      workspace other than ~/ros2_ws
 #
 set -euo pipefail
 GREEN=$'\033[32m'; YELLOW=$'\033[33m'; RED=$'\033[31m'; BOLD=$'\033[1m'; OFF=$'\033[0m'
@@ -25,9 +25,7 @@ die()  { printf '%s%s%s\n' "$RED" "$1" "$OFF"; exit 1; }
 . /etc/os-release
 [ "$VERSION_ID" = "24.04" ] || die "expected Ubuntu 24.04 (ROS 2 Jazzy), found $PRETTY_NAME"
 
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 USER_NAME="$(id -un)"
-WS="${CAMERA_WS:-$HOME/ros2_ws}"
 SRC="$HOME/src"
 REBOOT=0
 
@@ -35,8 +33,7 @@ REBOOT=0
 LIBCAMERA_REPO=https://github.com/raspberrypi/libcamera.git
 LIBCAMERA_TAG=v0.7.2+rpt20261009
 LIBCAMERA_VERSION=0.7.2
-CAMERA_ROS_REPO=https://github.com/christianrauch/camera_ros.git
-CAMERA_ROS_COMMIT=73bc59749f453cd2ddc5dc25f49a1dedf4415f13
+# camera_ros is pinned by the git submodule (ros2_ws/src/camera_ros, 73bc597).
 
 step "apt sources"
 # The Pi image shipped without noble-updates: installed libraries were newer
@@ -107,55 +104,12 @@ else
     sudo usermod -aG video "$USER_NAME"; ok "added to video"; REBOOT=1
 fi
 
-step "Camera workspace ($WS)"
-mkdir -p "$WS/src"
-[ -d "$WS/src/camera_ros" ] || git clone "$CAMERA_ROS_REPO" "$WS/src/camera_ros"
-if [ "$(git -C "$WS/src/camera_ros" rev-parse HEAD)" != "$CAMERA_ROS_COMMIT" ]; then
-    git -C "$WS/src/camera_ros" fetch -q
-    git -C "$WS/src/camera_ros" checkout -q "$CAMERA_ROS_COMMIT"
-fi
-# libcamera 0.7 dropped libcamera::dynamic_extent for std::dynamic_extent.
-PATCH="$HERE/camera_ros-libcamera-0.7.patch"
-if git -C "$WS/src/camera_ros" apply --check -R "$PATCH" 2>/dev/null; then
-    echo "    libcamera 0.7 patch already applied"
-else
-    git -C "$WS/src/camera_ros" apply "$PATCH"; ok "libcamera 0.7 patch applied"
-fi
-rm -rf "$WS/src/wall_e_bringup"
-cp -r "$HERE/wall_e_bringup" "$WS/src/"
-ok "wall_e_bringup copied"
-
-# ROS's setup scripts read unset variables, which `set -u` turns into a
-# fatal error -- so relax it just for the source.
-set +u
-# shellcheck disable=SC1091
-source /opt/ros/jazzy/setup.bash
-set -u
-[ -f /etc/ros/rosdep/sources.list.d/20-default.list ] || sudo rosdep init
-rosdep update -q
-rosdep install -y --from-paths "$WS/src" --ignore-src --rosdistro jazzy --skip-keys=libcamera
-# camera_ros builds with -Werror; libcamera 0.7 deprecates Span, still used there.
-(cd "$WS" && PKG_CONFIG_PATH="/usr/local/lib/aarch64-linux-gnu/pkgconfig:${PKG_CONFIG_PATH:-}" \
-    MAKEFLAGS=-j2 colcon build --cmake-args -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_CXX_FLAGS="-Wno-error=deprecated-declarations")
-ok "built $WS"
-
-step "systemd service"
-sed -e "s|@USER@|$USER_NAME|g" -e "s|@HOME@|$HOME|g" -e "s|@WS@|$WS|g" \
-    "$HERE/systemd/wall-e-camera.service" \
-    | sudo tee /etc/systemd/system/wall-e-camera.service >/dev/null
-sudo systemctl daemon-reload
-sudo systemctl enable wall-e-camera.service >/dev/null
-ok "wall-e-camera.service enabled"
-
 step "Done"
 if [ "$REBOOT" -eq 1 ]; then
     warn "Reboot required (group membership changed):  sudo reboot"
 fi
 cat <<INFO
 
-    sudo systemctl restart wall-e-camera     start the camera
-    journalctl -u wall-e-camera -f           watch it
-    ros2 topic hz /camera/image_raw          expect ~30 Hz
+    Next: ../src/walle_bringup/scripts/setup_pi.sh   (robot, camera_ros, services)
 
 INFO

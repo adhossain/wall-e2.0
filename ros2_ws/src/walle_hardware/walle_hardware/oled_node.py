@@ -16,7 +16,7 @@ import subprocess
 import time
 
 from sensor_msgs.msg import BatteryState, Range
-from std_msgs.msg import String
+from std_msgs.msg import Bool, String, UInt8MultiArray
 from rclpy.node import Node
 
 from .drivers import i2c
@@ -28,7 +28,39 @@ try:
 except ImportError:  # pragma: no cover
     Image = ImageDraw = ImageFont = None
 
-DEFAULTS = {"i2c_bus": 1, "address": 0x3C, "controller": "sh1106", "title": "Wall-E",
+class EspPanel:
+    """The panel on the ESP32 sensor board: the same drawing, sent as a
+    framebuffer through the esp32 node (/esp32/oled). The board flips it
+    for the upside-down mounting itself."""
+
+    width = 128
+    height = 64
+    available = True
+    error = ""
+    controller = "sh1106 on the ESP32"
+
+    def __init__(self, node: Node) -> None:
+        self.frame_pub = node.create_publisher(UInt8MultiArray, "/esp32/oled", 2)
+        self.power_pub = node.create_publisher(Bool, "/esp32/oled_power", 2)
+
+    def display(self, image) -> None:
+        if image.mode != "1":
+            image = image.convert("1")
+        self.frame_pub.publish(UInt8MultiArray(data=list(OledPanel.pack(image))))
+
+    def clear(self) -> None:
+        if Image is not None:
+            self.display(Image.new("1", (self.width, self.height), 0))
+
+    def on(self) -> None:
+        self.power_pub.publish(Bool(data=True))
+
+    def off(self) -> None:
+        self.power_pub.publish(Bool(data=False))
+
+
+DEFAULTS = {"transport": "i2c",      # i2c = panel on the Pi; esp32 = on the sensor board
+            "i2c_bus": 1, "address": 0x3C, "controller": "sh1106", "title": "Wall-E",
             "refresh_s": 1.0,
             "rotate_180": False}     # panel mounted upside down
 
@@ -50,8 +82,11 @@ class OledNode(Node):
     def __init__(self) -> None:
         super().__init__("oled")
         self.p = declare(self, DEFAULTS)
-        i2c.configure(self.p.i2c_bus)
-        self.panel = OledPanel(self.p.address, self.p.controller)
+        if str(self.p.transport).lower() == "esp32":
+            self.panel = EspPanel(self)
+        else:
+            i2c.configure(self.p.i2c_bus)
+            self.panel = OledPanel(self.p.address, self.p.controller)
         self.font = ImageFont.load_default() if ImageFont else None
         self.battery = None
         self.distance = None
@@ -59,7 +94,7 @@ class OledNode(Node):
         self.ui_state: dict = {}
         self.message = ""
         self.message_until = 0.0
-        self.status = StatusPublisher(self, f"OLED at 0x{self.p.address:02X}")
+        self.status = StatusPublisher(self, self.panel.controller)
         self.create_subscription(BatteryState, "/battery", self._on_battery, 10)
         self.create_subscription(Range, "/range/front", self._on_range, SENSOR)
         self.create_subscription(Range, "/range/rear", self._on_rear, SENSOR)

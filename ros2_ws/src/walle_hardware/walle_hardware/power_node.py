@@ -35,13 +35,14 @@ switch closes -- so "full" is 7.7 V, not 8.4.
 from __future__ import annotations
 
 import math
+import queue
 import statistics
 import threading
 import time
 from collections import deque
 
 from sensor_msgs.msg import BatteryState
-from std_msgs.msg import Float32
+from std_msgs.msg import Float32, Float32MultiArray
 from rclpy.node import Node
 
 from walle_interfaces.msg import CliffState
@@ -82,6 +83,12 @@ DEFAULTS = {
     "current.channel": 3,
     "current.poll_s": 0.25,
     "current.charge_threshold_a": 0.15,
+    # Used until current_cal writes a measured calibration. ACS712ELC-30A at
+    # 5 V: zero at 2.5 V, 66 mV/A, seen through a 10k/10k divider -> half that
+    # at the ADS pin. Charging pulls the output below zero, hence sign -1.
+    "current.zero_v": 1.25,
+    "current.volts_per_amp": 0.033,
+    "current.charge_sign": -1.0,
     "status_hz": 2.0,
 }
 
@@ -89,6 +96,54 @@ BATTERY_ABSENT_V = 1.0
 
 
 OFF_SCALE = "reading off the scale -- something right under the cliff sensor"
+
+
+class EspAdc:
+    """The ADS1115 on the ESP32 sensor board, read through the esp32 node.
+
+    Same read_voltage(channel) as the local chips. The cliff channel hands
+    out each new sample once (the board samples it at 100 Hz), so the cliff
+    loop runs at the sensor's pace; the others return the latest value, or
+    None once it is more than two seconds old."""
+
+    available = True
+    STALE_S = 2.0
+
+    def __init__(self, node: Node, cliff_channel: int) -> None:
+        self.cliff_channel = cliff_channel
+        self.latest: dict[int, tuple[float, float]] = {}
+        # Short on purpose: after a pause (asleep) only fresh samples count.
+        self.cliff = queue.Queue(maxsize=20)
+        node.create_subscription(Float32, "/esp32/cliff_v", self._on_cliff, 50)
+        node.create_subscription(Float32MultiArray, "/esp32/analog", self._on_analog, 10)
+
+    def _on_cliff(self, msg: Float32) -> None:
+        while True:
+            try:
+                self.cliff.put_nowait(float(msg.data))
+                return
+            except queue.Full:
+                try:
+                    self.cliff.get_nowait()
+                except queue.Empty:
+                    pass
+
+    def _on_analog(self, msg: Float32MultiArray) -> None:
+        now = time.monotonic()
+        for channel, value in enumerate(msg.data):
+            if math.isfinite(value):
+                self.latest[channel] = (float(value), now)
+
+    def read_voltage(self, channel: int) -> float | None:
+        if channel == self.cliff_channel:
+            try:
+                return self.cliff.get(timeout=0.1)
+            except queue.Empty:
+                return None
+        value = self.latest.get(channel)
+        if value is None or time.monotonic() - value[1] > self.STALE_S:
+            return None
+        return value[0]
 
 class PowerNode(Node):
     def __init__(self) -> None:
@@ -101,8 +156,14 @@ class PowerNode(Node):
             self.get_logger().info(f"cliff threshold {self.threshold:.3f} V, spike ceiling "
                                    f"{self.max_plausible:.2f} V from calibration.json")
 
-        i2c.configure(self.p.i2c_bus)
-        self.adc = make_adc(self.p.adc_type, self.p.address, self.p.adc_vref)
+        self.on_esp32 = str(self.p.adc_type).lower() == "esp32"
+        if self.on_esp32:
+            self.adc = EspAdc(self, self.p.cliff_channel)
+            self.adc_name = "ADS1115 on the ESP32 sensor board"
+        else:
+            i2c.configure(self.p.i2c_bus)
+            self.adc = make_adc(self.p.adc_type, self.p.address, self.p.adc_vref)
+            self.adc_name = f"ADC at 0x{self.p.address:02X}"
         divider = self.p.battery_divider_bottom / (self.p.battery_divider_top
                                                    + self.p.battery_divider_bottom)
         self.ratio = self.p.battery_calibration / divider
@@ -126,9 +187,9 @@ class PowerNode(Node):
         self._window: deque[float] = deque(maxlen=20)
         # pack current
         cal = calibration.read().get("current", {})
-        self.current_zero_v = cal.get("zero_v")
-        self.current_volts_per_amp = cal.get("volts_per_amp")
-        self.current_sign = float(cal.get("charge_sign", 1.0))
+        self.current_zero_v = cal.get("zero_v", self.p.current_zero_v)
+        self.current_volts_per_amp = cal.get("volts_per_amp", self.p.current_volts_per_amp)
+        self.current_sign = float(cal.get("charge_sign", self.p.current_charge_sign))
         self.current_samples: deque[float] = deque(maxlen=8)
         self.current_pin_v = math.nan
         self.current_a = math.nan          # positive = into the pack (charging)
@@ -139,7 +200,7 @@ class PowerNode(Node):
         # Every conversion, spikes included -- for calibration tools only.
         # The guard uses /cliff/state, which never carries a discarded spike.
         self.cliff_raw_pub = self.create_publisher(Float32, "/cliff/raw", SENSOR)
-        self.status = StatusPublisher(self, f"ADC at 0x{self.p.address:02X}")
+        self.status = StatusPublisher(self, self.adc_name)
         self.sleeping = False
         watch_power_mode(self, self._on_power)
         self.create_timer(1.0 / self.p.status_hz, self._publish_status)
@@ -192,7 +253,8 @@ class PowerNode(Node):
                 misses += 1
                 if misses > 10:
                     self.healthy = False
-                    self.fault = "ADC not responding"
+                    self.fault = ("no cliff readings from the ESP32" if self.on_esp32
+                              else "ADC not responding")
                     self._publish_cliff(False)
                 time.sleep(0.02)
                 continue
@@ -200,7 +262,7 @@ class PowerNode(Node):
             self._cliff_sample(voltage)
 
     def _read_current(self) -> None:
-        """ACS712 output on A3, median of the last few samples: motor PWM
+        """ACS712 output (via its divider), median of the last few samples: motor PWM
         on the shared rail makes single readings jumpy."""
         pin = self.adc.read_voltage(self.p.current_channel)
         if pin is None:
@@ -322,7 +384,8 @@ class PowerNode(Node):
                     self.get_logger().warning(f"cliff sensor is thrashing (sd {spread:.4f} V "
                                               f"on a {mean:.2f} V floor)")
                 self.healthy = False
-                self.fault = "erratic reading -- check the Sharp's wiring on ADS1115 A1"
+                self.fault = ("erratic reading -- check the cliff sensor's wiring on "
+                              f"ADS1115 A{self.p.cliff_channel}")
             else:
                 if not self.healthy:
                     self.get_logger().info(f"cliff sensor steady (sd {spread:.4f} V)")

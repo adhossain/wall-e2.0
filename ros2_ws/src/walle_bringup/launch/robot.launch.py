@@ -52,7 +52,9 @@ def generate_launch_description():
         hw("walle_hardware", "base"),
         hw("walle_hardware", "imu"),
         hw("walle_hardware", "power"),
-        hw("walle_hardware", "sonar"),
+        # The ESP32 sensor board: bumper + head ToFs, encoders, cliff/battery ADC,
+        # OLED. The HC-SR04 sonar node is retired (sonars removed 2026-11-07).
+        hw("walle_hardware", "esp32"),
         hw("walle_hardware", "gimbal"),
         hw("walle_hardware", "leds"),
         hw("walle_hardware", "buzzer"),

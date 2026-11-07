@@ -22,9 +22,9 @@ LEFT = ["EN", "VP36", "VN39", "D34", "D35", "D32", "D33", "D25", "D26", "D27", "
         "D12", "D13", "GND", "VIN"]
 RIGHT = ["D23", "D22", "TX0", "RX0", "D21", "D19", "D18", "D5", "TX2/17", "RX2/16", "D4",
          "D2", "D15", "GND", "3V3"]
-NET = {"VIN": "5V", "3V3": "3V3", "GND": "GND", "D34": "D34", "D35": "D35", "D32": "D32",
+NET = {"VIN": "5V", "3V3": "3V3", "GND": "GND", "D34": "nc:D34", "D35": "nc:D35", "D32": "D32",
        "D33": "D33", "D25": "D25", "D26": "D26", "D27": "D27", "D14": "D14", "D13": "D13",
-       "D23": "D23", "D22": "D22", "D21": "D21", "D19": "D19", "D18": "D18",
+       "D23": "D23", "D22": "D22", "D21": "D21", "D19": "nc:D19", "D18": "nc:D18",
        "TX2/17": "D17", "RX2/16": "D16", "D4": "D4"}
 for i, n in enumerate(LEFT):
     pad(EL, EY + i * P, NET.get(n, "nc:" + n), "U1", sq=(i == 0))
@@ -44,13 +44,9 @@ def conn(ref, title, x, y, pins, device, vertical=True, labels="right"):
 
 conn("J1", "PI LINK", 5.0, 4.5, [("5V", "5V"), ("GND", "GND"), ("TX>", "D14"), ("RX<", "D23")],
      "Pi 4 header: 5V pin 2, GND pin 6, RXD pin 10 (from TX>), TXD pin 8 (to RX<)", vertical=False, labels="below")
-conn("J2", "SONAR F", 5.0, 28.0, [("VCC", "5V"), ("TRIG", "D18"), ("ECHO", "ECHO_F"), ("GND", "GND")],
-     "HC-SR04 front (pin order of the sensor)")
-conn("J3", "SONAR R", 5.0, 39.5, [("VCC", "5V"), ("TRIG", "D19"), ("ECHO", "ECHO_R"), ("GND", "GND")],
-     "HC-SR04 rear")
-conn("J4", "ENC L", 5.0, 51.0, [("3V3", "3V3"), ("GND", "GND"), ("A", "D32"), ("B", "D33")],
+conn("J4", "ENC L", 5.0, 51.0, [("3V3", "3V3"), ("GND", "GND"), ("A", "D25"), ("B", "D26")],
      "left motor encoder (motor M+/M- stay on the HAT)")
-conn("J5", "ENC R", 5.0, 62.5, [("3V3", "3V3"), ("GND", "GND"), ("A", "D25"), ("B", "D26")],
+conn("J5", "ENC R", 5.0, 62.5, [("3V3", "3V3"), ("GND", "GND"), ("A", "D32"), ("B", "D33")],
      "right motor encoder")
 conn("J7", "OLED", 95.0, 37.0, [("GND", "GND"), ("VCC", "3V3"), ("SCL", "D22"), ("SDA", "D21")],
      "SH1106 OLED 0x3C (same pin order as the module)", labels="left")
@@ -65,17 +61,17 @@ conn("J11", "HEAD", 77.0, 76.5, [("5V", "5V"), ("3V3", "3V3"), ("GND", "GND"), (
      "head cable up the mast: head VL53L1X on bus 1 (SDA1/SCL1, 3V3), HuskyLens on bus 2 (SDA2/SCL2, 5V)", vertical=False, labels="above")
 conn("J12", "ACS712", 62.0, 4.5, [("5V", "5V"), ("GND", "GND"), ("OUT", "ACS_OUT")],
      "ACS712 current sensor (5 V supply)", vertical=False, labels="below")
-conn("J13", "CLIFF", 72.0, 4.5, [("VCC", "CLIFF_V"), ("GND", "GND"), ("OUT", "A1")],
+conn("J13", "CLIFF", 72.0, 4.5, [("VCC", "CLIFF_V"), ("GND", "GND"), ("OUT", "A2")],
      "cliff sensor; its VCC is chosen by JP1", vertical=False, labels="below")
-conn("J14", "BATT", 84.0, 4.5, [("BAT+", "BAT+"), ("GND", "GND")],
-     "battery + after the BMS: sense only, carries no current", vertical=False, labels="below")
+conn("J14", "VSENSE", 84.0, 4.5, [("S", "A0"), ("-", "GND")],
+     "Voltage Sensor module header (S, -); its screw terminal goes to BMS P+ and battery -", vertical=False, labels="below")
 conn("JP1", "CLIFF V", 72.0, 12.0, [("5V", "5V"), ("VCC", "CLIFF_V"), ("3V3", "3V3")],
      "jumper: cap the left pair for a 5 V cliff sensor, the right pair for 3.3 V", vertical=False, labels="below")
 
 # ADS1115 module: pin row at y=21, module body above it
 ADSX, ADSY = 33.5, 21.0
 ADS = [("VDD", "3V3"), ("GND", "GND"), ("SCL", "D22"), ("SDA", "D21"), ("ADDR", "GND"),
-       ("ALRT", "D27"), ("A0", "A0"), ("A1", "A1"), ("A2", "nc:A2"), ("A3", "A3")]
+       ("ALRT", "D27"), ("A0", "A0"), ("A1", "A1"), ("A2", "A2"), ("A3", "nc:A3")]
 for i, (n, net) in enumerate(ADS):
     pad(ADSX + i * P, ADSY, net, "U2", sq=(i == 0))
 
@@ -85,14 +81,8 @@ def res(ref, val, x, y, n1, n2, vertical=False):
     x2, y2 = (x, y + 10.16) if vertical else (x + 10.16, y)
     pad(x, y, n1, ref); pad(x2, y2, n2, ref)
     RES.append((ref, val, x, y, x2, y2))
-res("R3", "10k", 62.0, 17.5, "ACS_OUT", "A3")
-res("R4", "20k", 62.0, 21.5, "A3", "GND")
-res("R1", "4k", 80.0, 17.5, "BAT+", "A0")
-res("R2", "1k", 80.0, 21.5, "A0", "GND")
-res("R5", "1k", 11.5, 33.08, "ECHO_F", "D34")
-res("R6", "2k", 25.0, 33.08, "D34", "GND", vertical=True)
-res("R7", "1k", 11.5, 44.58, "ECHO_R", "D35")
-res("R8", "2k", 28.5, 44.58, "D35", "GND", vertical=True)
+res("R3", "10k", 62.0, 17.5, "ACS_OUT", "A1")
+res("R4", "20k", 62.0, 21.5, "A1", "GND")
 CAPS = []
 def cap(ref, val, x, y, n1, n2, polar, vertical=False):
     d = 3.5 if polar else 2.54
@@ -117,10 +107,9 @@ for hx, hy in HOLES:
 
 # ---------------------------------------------------------------- ratsnest
 GROUP = {"5V": "pwr5", "3V3": "pwr3", "D21": "i2c1", "D22": "i2c1", "D16": "i2c2", "D17": "i2c2",
-         "D14": "uart", "D23": "uart", "A0": "ana", "A1": "ana", "A3": "ana", "ACS_OUT": "ana",
-         "BAT+": "ana", "CLIFF_V": "pwr5", "D27": "ana", "D4": "ctl", "D13": "ctl",
-         "D32": "enc", "D33": "enc", "D25": "enc", "D26": "enc",
-         "D18": "son", "D19": "son", "D34": "son", "D35": "son", "ECHO_F": "son", "ECHO_R": "son"}
+         "D14": "uart", "D23": "uart", "A0": "ana", "A1": "ana", "A2": "ana", "ACS_OUT": "ana",
+         "CLIFF_V": "pwr5", "D27": "ana", "D4": "ctl", "D13": "ctl",
+         "D32": "enc", "D33": "enc", "D25": "enc", "D26": "enc"}
 lines = []
 nets = {}
 for p_ in pads:

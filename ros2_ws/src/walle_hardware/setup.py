@@ -23,6 +23,7 @@ setup(
             "imu = walle_hardware.imu_node:main",
             "power = walle_hardware.power_node:main",
             "sonar = walle_hardware.sonar_node:main",
+            "esp32 = walle_hardware.esp32_node:main",
             "gimbal = walle_hardware.gimbal_node:main",
             "lidar = walle_hardware.lidar_node:main",
             "leds = walle_hardware.leds_node:main",

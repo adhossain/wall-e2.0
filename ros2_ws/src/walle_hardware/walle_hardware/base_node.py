@@ -42,7 +42,7 @@ from rcl_interfaces.msg import SetParametersResult
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 from sensor_msgs.msg import Imu, JointState, LaserScan, Range
-from std_msgs.msg import String
+from std_msgs.msg import Int32MultiArray, String
 from std_srvs.srv import Trigger
 from tf2_ros import TransformBroadcaster
 
@@ -54,6 +54,47 @@ from .drivers import i2c, pca9685
 from .drivers.quadrature import Encoders
 from .node_util import (ERROR, OK, POWER_REQUEST, SENSOR, WARN, StatusPublisher, declare,
                         dumps, run, watch_power_mode, watch_static_yaw)
+
+class _WheelCount:
+    def __init__(self) -> None:
+        self.skipped = 0
+
+
+class EspEncoders:
+    """Wheel counts from the ESP32 sensor board (/esp32/encoders, published
+    by the esp32 node at 100 Hz). Same interface as the GPIO Encoders.
+    Counts start from zero at the first message, so a board that has been
+    counting for an hour does not look like a sudden journey."""
+
+    available = True
+    blocked: dict = {}
+
+    def __init__(self, node: Node, left_invert: bool = False, right_invert: bool = False) -> None:
+        self.left = _WheelCount()
+        self.right = _WheelCount()
+        self.signs = (-1 if left_invert else 1, -1 if right_invert else 1)
+        self.base = None
+        self.value = (0, 0)
+        self.updated_at = 0.0
+        node.create_subscription(Int32MultiArray, "/esp32/encoders", self._on_counts, SENSOR)
+
+    def _on_counts(self, msg: Int32MultiArray) -> None:
+        if len(msg.data) < 2:
+            return
+        raw = (msg.data[0] * self.signs[0], msg.data[1] * self.signs[1])
+        if self.base is None:
+            self.base = raw
+        self.value = (raw[0] - self.base[0], raw[1] - self.base[1])
+        if len(msg.data) >= 4:
+            self.left.skipped, self.right.skipped = int(msg.data[2]), int(msg.data[3])
+        self.updated_at = time.monotonic()
+
+    def counts(self) -> tuple[int, int]:
+        return self.value
+
+    def close(self) -> None:
+        pass
+
 
 DEFAULTS = {
     "i2c_bus": 1,
@@ -82,6 +123,7 @@ DEFAULTS = {
     "track_m": 0.12,
     # -- encoders and odometry
     "encoder.enabled": True,
+    "encoder.source": "gpio",        # gpio = Pi pins below; esp32 = the sensor board
     "encoder.left_pins": [4, 7],
     "encoder.right_pins": [19, 13],
     "encoder.left_invert": False,
@@ -222,7 +264,11 @@ class BaseNode(Node):
 
         self.encoders = None
         self.encoder_blocked = {"encoders": "disabled in config"}
-        if self.p.encoder_enabled:
+        if self.p.encoder_enabled and str(self.p.encoder_source).lower() == "esp32":
+            self.encoders = EspEncoders(self, self.p.encoder_left_invert,
+                                        self.p.encoder_right_invert)
+            self.encoder_blocked = {}
+        elif self.p.encoder_enabled:
             self.encoders = Encoders(tuple(self.p.encoder_left_pins),
                                      tuple(self.p.encoder_right_pins),
                                      self.p.encoder_left_invert, self.p.encoder_right_invert)

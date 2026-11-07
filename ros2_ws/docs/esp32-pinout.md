@@ -1,12 +1,13 @@
 # WALL-E 2.0 — ESP32 sensor board wiring
 
-Board: **ESP32 DevKit V1** (30-pin). Status: being wired (updated 2026-11-06).
+Board: **ESP32 DevKit V1** (30-pin). Status: wired and running the `walle` firmware (updated 2026-11-08).
+Installing everything from scratch: [INSTALL.md](INSTALL.md).
 
 ## What goes where
 
 | Connected to | Hardware |
 |---|---|
-| **ESP32** | both motor encoders, ADS1115 (battery divider, cliff sensor, ACS712 current sensor), both HC-SR04 sonars, three VL53L1X laser ToF sensors, HuskyLens, OLED, and later the INA219 |
+| **ESP32** | both motor encoders, ADS1115 (battery voltage sensor, ACS712 current sensor, cliff sensor), three VL53L1X laser ToF sensors (the sonars are gone), HuskyLens, OLED, and later the INA219 |
 | **Pi 4** | Robot HAT (PCA9685: motors, steering, pan/tilt; MPU6050 IMU; buzzer; WS2812 LED port; IR receiver port), camera (CSI ribbon), ESP32 (serial link), heatsink fan (GPIO26), RPLIDAR C1 (USB), Pi Zero audio (USB) |
 
 The lidar and the Pi Zero are USB devices and stay on the Pi; the fan
@@ -16,13 +17,13 @@ is switched by the Pi's own kernel.
 
 ```
                          Pi 4 + Robot HAT
-             5V (pin 2/4)   GND (pin 6)   TXD (pin 8)   RXD (pin 10)
-                  │             │             │              │
-          ┌───────┴─────────────┴─────────────┴──────────────┴──────┐
-          │  VIN           GND          GPIO23 (RX)    GPIO14 (TX)   │
+                            GND (pin 6)   TXD (pin 8)   RXD (pin 10)
+                                │             │              │
+          ┌─────────────────────┴─────────────┴──────────────┴──────┐
+          │  (VIN from buck) GND        GPIO23 (RX)    GPIO14 (TX)   │
           │                     ESP32 DevKit V1                     │
           │                                                         │
-          │  VIN (5 V out) ── HuskyLens +, sonars VCC, ACS712 VCC,  │
+          │  VIN (5 V out) ── HuskyLens +, ACS712 VCC,              │
           │                   cliff sensor VCC (if 5 V)             │
           │  3V3 ──────────── ADS1115, OLED, ToF ×3, encoders,      │
           │                   (INA219 later)                        │
@@ -31,8 +32,7 @@ is switched by the Pi's own kernel.
           │                                (INA219 later)           │
           │  I2C bus 2  SDA 16 / SCL 17 ── ToF front, ToF rear,     │
           │                                HuskyLens                │
-          │  Encoders   32/33 left, 25/26 right                     │
-          │  Sonars     TRIG 18 / ECHO 34 front, TRIG 19 / ECHO 35  │
+          │  Encoders   25/26 left, 32/33 right                     │
           │  XSHUT      4 front ToF, 13 rear ToF                    │
           │  ADS ALERT  27 (optional)                               │
           └─────────────────────────────────────────────────────────┘
@@ -49,25 +49,23 @@ is switched by the Pi's own kernel.
 | **4** | XSHUT, front VL53L1X | front ToF XSHUT |
 | **13** | XSHUT, rear VL53L1X | rear ToF XSHUT |
 | **27** | ADS1115 ALERT (optional) | ADS1115 ALRT |
-| **32** | Left encoder A | left motor encoder |
-| **33** | Left encoder B | left motor encoder |
-| **25** | Right encoder A | right motor encoder |
-| **26** | Right encoder B | right motor encoder |
-| **18** | Front sonar TRIG | HC-SR04 front TRIG |
-| **34** | Front sonar ECHO (input only) | HC-SR04 front ECHO **via 1k/2k divider** |
-| **19** | Rear sonar TRIG | HC-SR04 rear TRIG |
-| **35** | Rear sonar ECHO (input only) | HC-SR04 rear ECHO **via 1k/2k divider** |
+| **25** | Left encoder A | left motor encoder |
+| **26** | Left encoder B | left motor encoder |
+| **32** | Right encoder A | right motor encoder |
+| **33** | Right encoder B | right motor encoder |
 | **14** | UART2 TX → Pi | Pi header pin 10 (GPIO15 / RXD) |
 | **23** | UART2 RX ← Pi | Pi header pin 8 (GPIO14 / TXD) |
-| VIN | 5 V in from the Pi, and 5 V out to sensors | Pi pin 2 or 4; HuskyLens, sonars, ACS712, cliff |
+| VIN | 5 V in from the buck converter (set to 5.0 V), and 5 V out to sensors | buck output; HuskyLens, ACS712, cliff |
 | 3V3 | 3.3 V out (board regulator, 800 mA) | ADS1115, OLED, ToF ×3, encoders, INA219 |
 | GND | common ground | Pi, every sensor, battery negative |
-| 36, 39 | Spare (input only) | — |
+| 18, 19 | Spare | — |
+| 34, 35, 36, 39 | Spare (input only) | — |
 | 0, 2, 5, 12, 15 | **Do not use** (boot strapping pins) | — |
 | 1, 3 | **Do not use** (USB serial, used for flashing) | — |
 
-The sonars are temporary: once the ToF sensors replace them, GPIO 18, 19,
-34 and 35 become free.
+The HC-SR04 sonars have been removed: the three VL53L1X ToF sensors replace
+them, so GPIO 18, 19, 34 and 35 are free. (The first ESP32 had a faulty
+GPIO25; it was replaced, and the right encoder stays on 25/26.)
 
 ## I2C devices
 
@@ -88,8 +86,7 @@ matter: match the names, not the positions.
 
 On the ESP32 itself it is different: a pin labelled **SCK** (GPIO18, and
 GPIO14 on some diagrams) is the **SPI** clock, not I2C. Never wire an I2C
-clock to it; use GPIO22 (printed D22, "SCL" on pinout charts). GPIO18 is the
-front sonar's TRIG here.
+clock to it; use GPIO22 (printed D22, "SCL" on pinout charts).
 
 Both bumper ToF sensors (bus 2) start at 0x29. At boot the firmware holds
 both in reset, wakes the front one and gives it a new address, then wakes the
@@ -103,17 +100,35 @@ long.
 
 ### Link to the Pi 4
 
+Three wires. The ESP32's VIN comes from its own 5 V buck converter, **not**
+from the Pi: never connect both.
+
 | ESP32 | Pi 4 header |
 |---|---|
-| VIN | pin 2 or 4 (5 V) — short, thick wire |
-| GND | pin 6 (GND) |
+| GND | pin 6 (GND) — needed even though both share the battery − |
 | GPIO14 (TX) | pin 10 (GPIO15 / RXD) |
 | GPIO23 (RX) | pin 8 (GPIO14 / TXD) |
 
-TX and RX cross over. Both sides are 3.3 V: no level shifter. Pi setup
-(done when connecting): `dtoverlay=disable-bt` in the boot config and the
-serial login console off. Optional later: two Pi GPIOs to the ESP32's EN and
-GPIO0 to re-flash it over this link.
+TX and RX cross over. Both sides are 3.3 V: no level shifter. Tested
+2026-11-07: 300/300 lines echoed intact at 115200.
+
+On the Pi this is `/dev/ttyS0` (the mini UART; Bluetooth keeps the PL011).
+The serial login console must be off: no `console=serial0` in
+`/boot/firmware/cmdline.txt` and `serial-getty@ttyS0` disabled.
+
+Firmware: `firmware/esp32/walle` (`firmware/esp32/esp.sh flash walle` over
+USB). It streams text frames, `$<type>,<fields>*<checksum>`: encoder counts
+and the cliff reading at 100 Hz, each ToF reading as it arrives, battery and
+current pin voltages at 4 Hz, device status at 1 Hz; the Pi sends OLED pages
+back. Frame list: the top of `walle.ino` and
+`walle_hardware/drivers/esp32_link.py`. On the Pi the `esp32` node owns the
+port and publishes `/range/front`, `/range/rear`, `/range/head`,
+`/esp32/encoders`, `/esp32/cliff_v` and `/esp32/analog`; the power node
+(`adc_type: esp32`), base node (`encoder.source: esp32`) and OLED node
+(`transport: esp32`) read through it.
+
+Optional later: two Pi GPIOs to the ESP32's EN and GPIO0 to re-flash it over
+this link.
 
 ### MPU6050 IMU — stays on the Pi HAT
 
@@ -130,42 +145,42 @@ calibration: nothing changes. It is not wired to the ESP32.
 | SDA / SCL | GPIO21 / GPIO22 |
 | ADDR | GND (address 0x48) |
 | ALRT | GPIO27 (optional) |
-| **A0** | battery voltage divider |
-| **A1** | cliff sensor output |
-| **A2** | spare |
-| **A3** | ACS712 output, through its divider |
+| **A0** | battery voltage (Voltage Sensor module, S pin) |
+| **A1** | ACS712 current sensor, through its divider |
+| **A2** | cliff sensor output |
+| **A3** | spare |
 
-**A0 — battery voltage** (the existing 4k/1k divider):
+**A0 — battery voltage**, using the blue "Voltage Sensor" module (30 kΩ /
+7.5 kΩ inside, divides by 5):
 
 ```
-Battery + (after the BMS) ── 4 kΩ ──┬── A0          8.4 V full → 1.68 V at A0
-                                    │
-                                  1 kΩ
-                                    │
-                                   GND
+Battery + (BMS P+) ──► VCC ┐
+                           ├ [Voltage Sensor] ── S ──► ADS1115 A0
+Battery −          ──► GND ┘                  ── − ──► GND
+                                                 + ── not connected
 ```
 
-**A1 — cliff sensor:**
+8.4 V full → 1.68 V at A0; about 6.0 V empty → 1.20 V. Its "VCC" is only
+the divider input (draws ~0.2 mA), not a supply. On the carrier PCB, leave
+R1/R2 out, bridge R1 with a wire and bring S to J14's BAT+ pin.
 
-| Cliff sensor | Connects to |
-|---|---|
-| VCC | ESP32 VIN (5 V module) or 3V3 (3.3 V module): whichever it uses now |
-| GND | GND |
-| analog OUT | ADS1115 A1 (it reads at most ~1.7 V: safe) |
-
-**A3 — ACS712 current sensor**, in the battery's + lead:
+**A1 — ACS712 current sensor**, in the battery's + lead:
 
 ```
 BMS P+ ──► IP+ [ACS712] IP- ──► HAT battery input (+) and the charge socket (+)
 
 ACS712 VCC ── ESP32 VIN (5 V: the ACS712 needs 4.5-5.5 V)
 ACS712 GND ── GND
-ACS712 OUT ── 10 kΩ ──┬── ADS1115 A3
+ACS712 OUT ── 10 kΩ ──┬── ADS1115 A1
                       │
-                    20 kΩ
+                    10 kΩ   (as built: halves the voltage; firmware uses ×2)
                       │
                      GND
 ```
+
+As built: an ACS712ELC-30A (66 mV per amp at 5 V), with a 10k/10k divider.
+At 5 V it reads 2.5 V at 0 A, so A1 sits at 1.25 V; at 30 A, A1 stays below
+2.5 V: safe.
 
 - The ACS712's output swings 0.5-4.5 V around 2.5 V at zero current. The
   10k/20k divider scales it to ~0.33-3.0 V (1.67 V at zero), safe for the
@@ -179,9 +194,17 @@ ACS712 OUT ── 10 kΩ ──┬── ADS1115 A3
   replace it.
 - After fitting, calibrate once: `ros2 run walle_tools current_cal`.
 
+**A2 — cliff sensor:**
+
+| Cliff sensor | Connects to |
+|---|---|
+| VCC | ESP32 VIN (5 V module) or 3V3 (3.3 V module): whichever it uses now |
+| GND | GND |
+| analog OUT | ADS1115 A2 (it reads at most ~1.7 V: safe) |
+
 ### INA219 (reserved for later)
 
-When it replaces the ACS712 and the A0 divider:
+When it replaces the ACS712 and the voltage sensor module:
 
 | INA219 | Connects to |
 |---|---|
@@ -210,28 +233,12 @@ of 20 AWG or 48 cm of 18 AWG), calibrated once against a multimeter.
 |---|---|---|
 | VCC | 3V3 | 3V3 |
 | GND | GND | GND |
-| A | GPIO32 | GPIO25 |
-| B | GPIO33 | GPIO26 |
+| A | GPIO25 | GPIO32 |
+| B | GPIO26 | GPIO33 |
 
-Powered from 3V3, their outputs stay at 3.3 V: safe for the ESP32. The
+As built and spin-tested (2026-11-07): both count up when their wheel turns
+forward. Powered from 3V3, their outputs stay at 3.3 V: safe for the ESP32. The
 motor power wires (M+/M-) stay on the HAT's motor ports.
-
-### HC-SR04 sonars (temporary)
-
-| HC-SR04 | Front | Rear |
-|---|---|---|
-| VCC | VIN (5 V) | VIN (5 V) |
-| GND | GND | GND |
-| TRIG | GPIO18 | GPIO19 |
-| ECHO | 1 kΩ → GPIO34 | 1 kΩ → GPIO35 |
-
-```
-ECHO ── 1 kΩ ──┬── GPIO34 (or 35)       5 V echo → 3.3 V at the pin
-               │
-             2 kΩ
-               │
-              GND
-```
 
 ### VL53L1X laser ToF sensors
 
@@ -277,22 +284,22 @@ with its own SCL if you can:
 
 ## Power
 
-The ESP32 board is the power hub for all of the above. Its 5 V comes from
-the Pi over the VIN wire; every sensor takes power from VIN or 3V3.
+The ESP32 board is the power hub for all of the above. Its 5 V comes from a
+buck converter set to 5.0 V (not from the Pi); every sensor takes power from
+VIN or 3V3.
 
 | Supply | Load | Total | Limit |
 |---|---|---|---|
 | ESP32 3V3 | ESP32 80 + ToF ×3 120 + encoders 40 + ADS/OLED ~20 mA | **~260 mA** | 800 mA (regulator warm, ~0.45 W: fine) |
-| VIN (5 V, from the Pi) | 3V3 side 260 + HuskyLens 320 + sonars 30 + ACS712 10 + cliff 40 mA | **~660 mA peak** | the Pi's 5 V, fed by the HAT: fine |
+| VIN (5 V, from the buck) | 3V3 side 260 + HuskyLens 320 + ACS712 10 + cliff 40 mA | **~630 mA peak** | the buck converter: fine |
 
-- **Feed VIN from the Pi, not from USB.** On USB, VIN only gives about 4.7 V
-  and roughly 500 mA: not enough for the HuskyLens and the sonars.
-- Unplug the VIN wire before plugging in USB to flash, unless your board has
-  a diode between USB 5 V and VIN (many clones do not).
+- **Feed VIN from the buck, not from USB.** On USB, VIN only gives about 4.7 V
+  and roughly 500 mA: not enough for the HuskyLens and everything else.
+- Disconnect the buck from VIN before plugging in USB to flash, unless your
+  board has a diode between USB 5 V and VIN (many clones do not).
 - Keep the ESP32's Wi-Fi off: it adds up to 250 mA peaks on 3V3 and is not
   needed.
-- **Nothing may put more than 3.3 V on an ESP32 pin**: sonar ECHO through the
-  divider, ACS712 OUT through its divider (to the ADS1115), ADS1115 on 3V3,
+- **Nothing may put more than 3.3 V on an ESP32 pin**: ACS712 OUT through its divider (to the ADS1115), ADS1115 on 3V3,
   HuskyLens checked first.
 - Common ground everywhere, including the battery negative.
 
@@ -314,4 +321,4 @@ resistors from some of them.
 | GPIO25 | reserved: night-vision IR LEDs |
 | CSI | camera |
 | USB | RPLIDAR C1, Pi Zero audio link, ESP32 (only for flashing) |
-| **Freed** | GPIO 4, 5, 6, 7, 13, 19, 23, 24 (encoders and sonars) |
+| **Freed** | GPIO 4, 5, 6, 7, 13, 19, 23, 24 (encoders and the removed sonars) |

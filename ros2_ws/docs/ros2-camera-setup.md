@@ -7,15 +7,18 @@ moves.
 
 ```bash
 cd ~/wall-e/ros2_ws/camera
-./setup_camera.sh           # as your normal user; asks for sudo
-sudo reboot                 # if it says so
-sudo systemctl restart wall-e-camera
+./setup_camera.sh                              # ROS 2 + libcamera; asks for sudo
+../src/walle_bringup/scripts/setup_pi.sh       # builds camera_ros, installs the service
+sudo reboot                                    # if either says so
 ros2 topic hz /camera/image_raw
 ```
 
-Then run `../src/walle_bringup/scripts/setup_pi.sh` for the robot itself
-(see `../README.md`). The two are separate on purpose: the camera has its own
-workspace and service, and the robot uses its stream.
+**Changed 2026-11-08:** camera_ros used to live in a separate workspace
+(`~/ros2_ws`, with a `wall_e_bringup` package). It is now a git submodule in
+this workspace (`src/camera_ros`), patched and built by `setup_pi.sh`, and
+`walle_bringup` holds its launch file, `config/camera.yaml` and the service.
+Where this page says `~/ros2_ws` or `wall_e_bringup` below, read
+`~/wall-e/ros2_ws` and `walle_bringup`. The full install: `INSTALL.md`.
 
 ## What runs
 

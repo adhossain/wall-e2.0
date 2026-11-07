@@ -139,7 +139,6 @@ ul.notes b { font-weight: 600; }
       <span><i style="background:var(--g-uart)"></i>serial to Pi</span>
       <span><i style="background:var(--g-ana)"></i>analog / ADS1115</span>
       <span><i style="background:var(--g-enc)"></i>encoders</span>
-      <span><i style="background:var(--g-son)"></i>sonars</span>
       <span><i style="background:var(--g-ctl)"></i>ToF XSHUT</span>
       <span><i style="background:#b9c4bb"></i>grey pads: GND, to the bottom plane</span>
     </div>
@@ -158,9 +157,9 @@ ul.notes b { font-weight: 600; }
         <table>
           <thead><tr><th>Track</th><th>Width</th></tr></thead>
           <tbody>
-            <tr><td>5 V from J1 to VIN, sonars, ACS712, J11</td><td class="num">1.0 mm</td></tr>
+            <tr><td>5 V from J1 to VIN, ACS712, cliff, J11</td><td class="num">1.0 mm</td></tr>
             <tr><td>3.3 V from the ESP32 3V3 pin</td><td class="num">0.8 mm</td></tr>
-            <tr><td>Signals (I2C, encoders, sonars, serial)</td><td class="num">0.3 mm</td></tr>
+            <tr><td>Signals (I2C, encoders, serial)</td><td class="num">0.3 mm</td></tr>
             <tr><td>Clearance</td><td class="num">0.25 mm</td></tr>
           </tbody>
         </table>
@@ -198,17 +197,13 @@ ul.notes b { font-weight: 600; }
           <tr><td class="ref">U2</td><td>ADS1115 module on a 10-way female header</td><td class="num">1</td><td>ADDR to GND on the board: 0x48</td></tr>
           <tr><td class="ref">J1</td><td>4-way header</td><td class="num">1</td><td>to the Pi: 5V, GND, TX, RX</td></tr>
           <tr><td class="ref">J4, J5, J7, J10</td><td>4-way JST-XH</td><td class="num">4</td><td>encoders, OLED, INA219 (the IMU stays on the Pi HAT)</td></tr>
-          <tr><td class="ref">J2, J3</td><td>4-way JST-XH</td><td class="num">2</td><td>sonars</td></tr>
           <tr><td class="ref">J8, J9</td><td>5-way JST-XH</td><td class="num">2</td><td>ToF front/rear</td></tr>
           <tr><td class="ref">J11</td><td>7-way JST-XH</td><td class="num">1</td><td>head cable: both I2C buses + 5V, 3V3, GND</td></tr>
           <tr><td class="ref">J12, J13</td><td>3-way JST-XH</td><td class="num">2</td><td>ACS712, cliff sensor</td></tr>
-          <tr><td class="ref">J14</td><td>2-way screw terminal or JST-XH</td><td class="num">1</td><td>battery sense</td></tr>
+          <tr><td class="ref">J14</td><td>2-way JST-XH</td><td class="num">1</td><td>Voltage Sensor module: S, − (its own screw terminal takes the battery)</td></tr>
           <tr><td class="ref">JP1</td><td>3-pin header + jumper cap</td><td class="num">1</td><td>cliff sensor 5 V / 3.3 V</td></tr>
-          <tr><td class="ref">R1</td><td>4 kΩ ¼ W (3.9k + 100 Ω, or keep your measured 4k)</td><td class="num">1</td><td>battery divider top</td></tr>
-          <tr><td class="ref">R2, R5, R7</td><td>1 kΩ ¼ W</td><td class="num">3</td><td>battery divider bottom, sonar echo series</td></tr>
-          <tr><td class="ref">R6, R8</td><td>2 kΩ ¼ W</td><td class="num">2</td><td>sonar echo to GND</td></tr>
           <tr><td class="ref">R3</td><td>10 kΩ ¼ W</td><td class="num">1</td><td>ACS712 divider top</td></tr>
-          <tr><td class="ref">R4</td><td>20 kΩ ¼ W</td><td class="num">1</td><td>ACS712 divider bottom</td></tr>
+          <tr><td class="ref">R4</td><td>20 kΩ ¼ W, or two 10 kΩ in series</td><td class="num">1</td><td>ACS712 divider bottom</td></tr>
           <tr><td class="ref">C1</td><td>100 µF 16 V electrolytic</td><td class="num">1</td><td>5 V input</td></tr>
           <tr><td class="ref">C2</td><td>10 µF 16 V electrolytic</td><td class="num">1</td><td>3.3 V rail</td></tr>
           <tr><td class="ref">C3</td><td>100 nF ceramic</td><td class="num">1</td><td>at the ADS1115</td></tr>
