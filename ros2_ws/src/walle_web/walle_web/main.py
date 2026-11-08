@@ -1,7 +1,7 @@
 """
 Entry point: `ros2 run walle_web web`.
 
-The bridge node spins on a multi-threaded executor in the background; the
+The bridge node spins on a single-threaded executor in the background; the
 HTTP server owns the main thread. Ctrl-C or a launch shutdown stops both
 and leaves the car braked (the bridge publishes a final stop).
 """
@@ -14,7 +14,7 @@ import threading
 import time
 
 import rclpy
-from rclpy.executors import MultiThreadedExecutor
+from rclpy.executors import SingleThreadedExecutor
 from rclpy.signals import SignalHandlerOptions
 
 from . import server, ws_compat
@@ -42,7 +42,11 @@ def main(args=None) -> None:
     # The HTTP server owns SIGINT/SIGTERM below; rclpy's handlers would race it.
     rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
     bridge = Bridge()
-    executor = MultiThreadedExecutor(num_threads=4)
+    # One thread is enough: no callback here blocks (service calls are made
+    # from Flask threads and only wait on their futures). The 4-thread
+    # executor re-built its wait set and handed every message to a worker,
+    # which cost ~a whole core at the 600 MHz sleep clock.
+    executor = SingleThreadedExecutor()
     executor.add_node(bridge)
     threading.Thread(target=_spin, args=(executor, bridge), name="ros", daemon=True).start()
 

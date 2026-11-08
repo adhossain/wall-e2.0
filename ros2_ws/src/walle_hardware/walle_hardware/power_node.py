@@ -19,12 +19,14 @@ threshold of 0.86 V; that is kept only as a provisional default.
     brake slide from full speed      -9 cm
     travel while confirming 4 samples         ~49 ms
 
-FLAT BATTERY. The Sharp runs off the 5 V rail; as the 2S pack sags the rail
-droops and the reading collapses toward the threshold, producing false
-cliffs. Below cliff_min_battery_v the guard switches OFF (bypassed=True)
-rather than believing bad data. That is the owner's choice and the trade is
-real: below it the car drives forward with NO fall protection, and the UI
-flashes to say so. Hysteresis stops it flapping at the edge.
+FLAT BATTERY (cliff.low_battery_bypass, OFF on this robot). When the Sharp
+ran off the HAT's 5 V rail, a sagging 2S pack drooped the rail and the reading
+collapsed toward the threshold, producing false cliffs; so below
+cliff_min_battery_v the guard switched OFF (bypassed=True) rather than
+believe bad data. The sensor now has its own buck converter -- a steady 5 V
+whatever the pack does -- so the guard stays on at any voltage and there is
+no low-battery cliff warning. Set the parameter true only if the sensor goes
+back on a rail that sags with the battery.
 
 BATTERY. Divider is 4k/1k (5:1), not the 3k/1k the HAT V3.1 schematic
 shows; plus a 2.6% correction measured against a meter at the terminals.
@@ -50,7 +52,8 @@ from walle_interfaces.msg import CliffState
 from . import calibration
 from .drivers import i2c
 from .drivers.adc import make_adc
-from .node_util import ERROR, OK, SENSOR, WARN, StatusPublisher, declare, run, watch_power_mode
+from .node_util import (ERROR, OK, SENSOR, WARN, StatusPublisher, declare, run, slow_when_asleep,
+                        watch_power_mode)
 
 DEFAULTS = {
     "i2c_bus": 1,
@@ -66,6 +69,10 @@ DEFAULTS = {
     "battery.empty_v": 6.0,
     "battery.warn_v": 6.4,
     "battery.poll_s": 2.0,
+    # Where the pack voltage comes from: "ina219" = the INA219's bus voltage
+    # (VIN- sits on BMS P+; falls back to the divider if it goes quiet), or
+    # "adc" = the divider on battery.channel.
+    "battery.source": "ina219",
     # -- cliff
     "cliff.enabled": True,
     "cliff.channel": 1,
@@ -73,6 +80,7 @@ DEFAULTS = {
     "cliff.confirm_samples": 4,
     "cliff.max_plausible_v": 1.70,
     "cliff.noise_limit_fraction": 0.10,
+    "cliff.low_battery_bypass": False,     # see FLAT BATTERY above
     "cliff.min_battery_v": 7.00,
     "cliff.restore_battery_v": 7.20,
     # -- pack current (ACS712 in the BMS P+ lead, through a divider, on A3)
@@ -89,12 +97,17 @@ DEFAULTS = {
     "current.zero_v": 1.25,
     "current.volts_per_amp": 0.033,
     "current.charge_sign": -1.0,
+    # What the ACS712 is in: "load" = between the battery and the robot (it reads
+    # the robot's draw; charging comes from the INA219 in the charger line), or
+    # "battery" = the pack lead (charger and load mixed: the old single-sensor setup).
+    "current.line": "load",
     "status_hz": 2.0,
 }
 
 BATTERY_ABSENT_V = 1.0
 
 
+PAUSED = "paused while asleep"
 OFF_SCALE = "reading off the scale -- something right under the cliff sensor"
 
 
@@ -194,7 +207,15 @@ class PowerNode(Node):
         self.current_pin_v = math.nan
         self.current_a = math.nan          # positive = into the pack (charging)
         self.charging: bool | None = None  # None until calibrated
+        # INA219 in the charger line (ESP32 board): amps into the battery, its voltage
+        self.charger_a = math.nan
+        self.charger_v = math.nan
+        self.charger_at = 0.0
+        self.load_a = math.nan             # what the robot draws (ACS712 on the load line)
+        self.voltage_source = ""
 
+        if self.on_esp32:
+            self.create_subscription(Float32MultiArray, "/esp32/charger", self._on_charger, 10)
         self.battery_pub = self.create_publisher(BatteryState, "/battery", 10)
         self.cliff_pub = self.create_publisher(CliffState, "/cliff/state", SENSOR)
         # Every conversion, spikes included -- for calibration tools only.
@@ -203,7 +224,7 @@ class PowerNode(Node):
         self.status = StatusPublisher(self, self.adc_name)
         self.sleeping = False
         watch_power_mode(self, self._on_power)
-        self.create_timer(1.0 / self.p.status_hz, self._publish_status)
+        slow_when_asleep(self, self.create_timer(1.0 / self.p.status_hz, self._publish_status), 2.0)
 
         if not self.adc.available:
             self.fault = i2c.IMPORT_ERROR or f"ADC not available at 0x{self.p.address:02X}"
@@ -223,6 +244,9 @@ class PowerNode(Node):
             self._below = self._above = 0
             self.healthy = False
             self.fault = "waking up"
+        elif self.p.cliff_enabled:
+            self.healthy = False
+            self.fault = PAUSED
         self.sleeping = sleeping
 
     # -- the one thread that talks to the chip --------------------------------
@@ -261,6 +285,40 @@ class PowerNode(Node):
             misses = 0
             self._cliff_sample(voltage)
 
+    def _on_charger(self, msg: Float32MultiArray) -> None:
+        if len(msg.data) < 2:
+            return
+        self.charger_a, self.charger_v = float(msg.data[0]), float(msg.data[1])
+        self.charger_at = time.monotonic()
+        self._update_charging()
+
+    def _charger_fresh(self) -> bool:
+        return time.monotonic() - self.charger_at < 2.0
+
+    def _update_charging(self) -> None:
+        """Charging = current flowing in from the charger. With the INA219 in
+        the charger line that is measured directly, so the robot's own draw
+        cannot flip it. Without it (or with the ACS712 in the pack lead), the
+        net pack current decides, as before. Hysteresis: on above the
+        threshold, off below half of it."""
+        if self._charger_fresh():
+            flow = self.charger_a
+        elif self.p.current_line == "battery" and not math.isnan(self.current_a):
+            flow = self.current_a
+        else:
+            self.charging = None
+            return
+        threshold = self.p.current_charge_threshold_a
+        self.charging = flow > (threshold / 2.0 if self.charging else threshold)
+
+    def battery_current(self) -> float:
+        """Amps into the battery (+ charging, - discharging), the ROS convention."""
+        if self.p.current_line == "battery":
+            return self.current_a
+        if math.isnan(self.load_a):
+            return math.nan
+        return (self.charger_a if self._charger_fresh() else 0.0) - self.load_a
+
     def _read_current(self) -> None:
         """ACS712 output (via its divider), median of the last few samples: motor PWM
         on the shared rail makes single readings jumpy."""
@@ -273,19 +331,22 @@ class PowerNode(Node):
             return
         self.current_a = ((self.current_pin_v - float(self.current_zero_v))
                           / float(self.current_volts_per_amp) * self.current_sign)
-        # Hysteresis: charging on above the threshold, off below half of it,
-        # so a charger trickling at the edge does not flicker the indicator.
-        threshold = self.p.current_charge_threshold_a
-        if self.charging:
-            self.charging = self.current_a > threshold / 2.0
-        else:
-            self.charging = self.current_a > threshold
+        if self.p.current_line == "load":
+            # Same formula, other meaning: current flowing out of the battery
+            # into the robot reads as "discharging", so the draw is its negative.
+            self.load_a = -self.current_a
+        self._update_charging()
 
     def _read_battery(self) -> None:
-        pin = self.adc.read_voltage(self.p.battery_channel)
-        if pin is None:
-            return
-        self.samples.append(pin * self.ratio)
+        if self.p.battery_source == "ina219" and self._charger_fresh() and self.charger_v > 0.5:
+            self.voltage_source = "INA219"
+            self.samples.append(self.charger_v)
+        else:
+            pin = self.adc.read_voltage(self.p.battery_channel)
+            if pin is None:
+                return
+            self.voltage_source = f"divider on A{self.p.battery_channel}"
+            self.samples.append(pin * self.ratio)
         if len(self.samples) < 3:
             return
         # A motor stall injects noise into the 5 V rail; median-filter it so
@@ -323,11 +384,16 @@ class PowerNode(Node):
         msg.design_capacity = math.nan
         msg.capacity = math.nan
         msg.charge = math.nan
-        msg.current = float(self.current_a)
+        msg.current = float(self.battery_current())
         msg.temperature = math.nan
         self.battery_pub.publish(msg)
 
     def _update_bypass(self) -> None:
+        if not self.p.cliff_low_battery_bypass:
+            if self.bypassed:
+                self.bypassed = False
+                self.get_logger().info("cliff guard back on: low-battery bypass disabled")
+            return
         if not self.present:
             if self.bypassed:
                 self.bypassed = False
@@ -432,8 +498,13 @@ class PowerNode(Node):
                         "voltage": round(self.voltage, 2) if self.present else 0.0,
                         "percent": self.percent if self.present else 0, "low": self.low,
                         "charging": self.charging,
-                        "current_a": None if math.isnan(self.current_a)
-                        else round(self.current_a, 2),
+                        "current_a": None if math.isnan(self.battery_current())
+                        else round(self.battery_current(), 2),
+                        "load_a": None if math.isnan(self.load_a) else round(self.load_a, 2),
+                        "charger_a": round(self.charger_a, 3) if self._charger_fresh() else None,
+                        "charger_v": round(self.charger_v, 2) if self._charger_fresh() else None,
+                        "current_line": self.p.current_line,
+                        "voltage_source": self.voltage_source,
                         "current_pin_v": None if math.isnan(self.current_pin_v)
                         else round(self.current_pin_v, 4),
                         "current_calibrated": self.charging is not None},

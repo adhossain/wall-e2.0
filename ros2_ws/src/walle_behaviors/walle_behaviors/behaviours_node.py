@@ -33,6 +33,7 @@ from sensor_msgs.msg import Imu, LaserScan, Range
 from std_msgs.msg import String
 
 from walle_hardware.node_util import (LATCHED, OK, SENSOR, StatusPublisher, declare, run,
+                                      slow_when_asleep,
                                      watch_static_yaw)
 from walle_hardware.scan_geometry import nearest_in_sector, robot_points
 from walle_interfaces.msg import CliffState, DriveCommand, GimbalCommand
@@ -142,12 +143,12 @@ class BehavioursNode(Node):
         # Sensor streams only while a mode runs: an idle engine taking ~150
         # messages a second into Python cost half a core for nothing.
         self.sensor_subs: list = []
-        self.create_timer(0.2, self._reconcile_sensors)
+        slow_when_asleep(self, self.create_timer(0.2, self._reconcile_sensors), 1.0)
         self.create_subscription(String, "/base/status", lambda m: self._json("base", m), LATCHED)
         self.create_subscription(String, "/sonar/status", lambda m: self._json("sonar", m), LATCHED)
         self.create_subscription(String, "/gimbal/status", lambda m: self._json("gimbal", m), LATCHED)
-        self.create_timer(0.1, self._republish)
-        self.create_timer(0.5, self._publish_status)
+        slow_when_asleep(self, self.create_timer(0.1, self._republish), 1.0)
+        slow_when_asleep(self, self.create_timer(0.5, self._publish_status), 2.0)
         threading.Thread(target=self._loop, name="behaviours", daemon=True).start()
 
     def _on_params(self, params) -> SetParametersResult:

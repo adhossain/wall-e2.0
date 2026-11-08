@@ -61,9 +61,10 @@ lidar, IMU and all the decision-making.
 | Buck converter | feeds the ESP32's VIN at **5.0 V** |
 | ADS1115 module | 16-bit ADC, address 0x48 |
 | "Voltage Sensor" module | 30k/7.5k divider (÷5), battery voltage on ADS A0 |
-| ACS712ELC-30A | pack current on ADS A1, through a 10k/10k divider |
+| ACS712ELC-30A | robot load current (battery → HAT) on ADS A1, through a 10k/10k divider |
+| INA219 module (stock 0.1 Ω shunt) | charger current (charger → battery), I2C 0x40; up to 3.2 A |
 | Cliff sensor (analog IR) | ADS A2; floor reads ~2.2 V, a drop reads low |
-| 3 × VL53L1X ToF | front and rear bumpers, and one on the pan/tilt head |
+| 3 × VL53L1X ToF | front and rear bumpers, and one on the pan/tilt head, mounted on the HuskyLens's lower tab (~2.5 cm under its lens, looking the same way), so it ranges whatever is in the middle of the HuskyLens picture |
 | HuskyLens | on the pan/tilt head, in **I2C** protocol mode |
 | SH1106 OLED 128×64 | status screen, mounted upside down |
 | RPLIDAR C1 | USB (CP2102N chip) |
@@ -96,7 +97,7 @@ The full table, with every sensor's wiring and why, is in
 
 | ESP32 | Function | Goes to |
 |---|---|---|
-| 21 / 22 | I2C bus 1 SDA / SCL, 400 kHz | ADS1115 0x48, OLED 0x3C, head VL53L1X 0x29 |
+| 21 / 22 | I2C bus 1 SDA / SCL, 400 kHz | ADS1115 0x48, OLED 0x3C, head VL53L1X 0x29, INA219 0x40 |
 | 16 / 17 | I2C bus 2 SDA / SCL, 100 kHz | front VL53L1X (0x30), rear VL53L1X (0x31), HuskyLens 0x32 (T = SDA, R = SCL) |
 | 4 / 13 | XSHUT front / rear ToF | the bumper ToFs' XSHUT pins |
 | 25 / 26 | left encoder A / B | left motor encoder |
@@ -120,8 +121,17 @@ Rules that matter:
 - **TX goes to RX** across the link. Both sides are 3.3 V: no level shifter.
 - I2C names: SCL = SCK = CLK (clock), SDA = DAT (data). Match names, not
   positions. The ESP32's own "SCK" pin (GPIO18) is SPI: don't use it for I2C.
-- The charge socket connects on the HAT side of the ACS712, so charging
-  current reads negative. That's how the robot knows it's charging.
+- **Two current sensors, one per direction:**
+
+  ```
+                  ┌── ACS712 IP+ → IP- ──► HAT battery input     (robot load)
+  BMS P+ ─────────┤
+                  └── INA219 VIN- ◄ VIN+ ◄── charger socket +    (charge current)
+  ```
+
+  "Charging" comes from the INA219 alone, so the robot's own draw can't
+  flip it. Battery net = charger − load. The INA219's VIN- reads the pack
+  voltage even with the charger unplugged; if it floats, a power wire is off.
 
 ### 3.3 Power
 
@@ -178,7 +188,17 @@ The main nodes:
 | `lidar`, `scan_filter` | RPLIDAR C1 → `/scan` → `/scan_filtered` |
 | `gimbal`, `leds`, `buzzer`, `ir_remote`, `oled` | the HAT's devices; the OLED picture goes through `esp32` |
 | `behaviours`, `vision` | autonomy modes, camera modes, follow |
+| `husky_track` | keeps a HuskyLens target centred with the gimbal |
 | `web` | the console on port 5000, health checks, audio, Claude mode |
+
+**CPU.** The nodes run on rclpy's `EventsExecutor`, which costs much less per
+callback on the Pi than the standard executor. It's still marked experimental
+in Jazzy. If a node misbehaves, set `Environment=WALLE_EXECUTOR=single` in
+`walle.service` to go back to the standard one.
+
+While asleep, the ESP32 goes quiet, and node status and idle timers slow down.
+Awake rates are untouched. Measured on this robot: about 8% CPU asleep and
+about 45% awake (with the camera streaming to a browser).
 
 Settings live in `ros2_ws/src/walle_bringup/config/walle.yaml`. Measured values
 (steering, IMU level, cliff threshold, gimbal limits) are saved to
@@ -209,14 +229,45 @@ the XOR of the characters between `$` and `*`, as in NMEA:
 | `$S,ms,encL,encR,cliff_mV` | 100 Hz | encoder counts (cumulative), cliff reading (−1 = none) |
 | `$T,id,mm,status` | ~27 Hz per sensor | one ToF reading: `h` head, `f` front, `r` rear; VL53L1X status (0 = valid, 254 = timeout) |
 | `$A,a0_mV,a1_mV,a3_mV` | 4 Hz | ADS pin voltages, before the dividers (the Pi applies them) |
-| `$I,fw,uptime,flags,badL,badR,rx_bad,tof_restarts` | 1 Hz | firmware version, which devices are working |
+| `$P,shunt_uV,bus_mV` | 10 Hz | INA219: shunt voltage (÷ 0.1 Ω = amps into the battery) and VIN- voltage |
+| `$I,fw,uptime,flags,badL,badR,rx_bad,tof_restarts,quiet` | 1 Hz | firmware version, which devices are working |
+| `$H,algo,frame,learned,n,[k,id,x,y,w,h]…` | 10 Hz | HuskyLens results (fw 6): up to 8 objects, `b` = box (centre, size), `a` = line arrow; 320×240, id 0 = not learned |
 | `$D,page,hex` (Pi → ESP32) | on change | one 128-byte OLED page |
 | `$O,0/1` (Pi → ESP32) | | OLED off / on |
+| `$K,algo` `$L,id` `$F` `$N,id,name` (Pi → ESP32) | | HuskyLens mode (0 face … 6 classify), learn, forget all, screen name |
+| `$Z,0/1` (Pi → ESP32) | every 5 s while asleep | quiet mode (fw 7). Sensors keep running, but frames slow to S 4 Hz, ToF 2 Hz each, P 2 Hz, A/H 1 Hz. It lapses on its own 15 s after the last `$Z,1`. |
 
 The Pi side is `walle_hardware/drivers/esp32_link.py` (parser, unit-tested in
 `test/test_esp32_link.py`) and `walle_hardware/esp32_node.py`. If the ESP32
 restarts, its counts start from zero again. The node folds that into an
 offset, so odometry doesn't jump.
+
+**HuskyLens.** The ESP32 asks it for results 10 times a second over I2C and
+forwards them as `$H`. The `esp32` node publishes them on `/huskylens/results`
+(JSON) and takes `/huskylens/command`:
+- `mode face|tracking|objects|line|colour|tag|classify`
+- `learn <id> [name]`
+- `name <id> <name>`
+- `forget`
+
+The mode and the names you give learned IDs are kept per mode in
+`~/.walle/huskylens.json`. They're re-applied when the board restarts.
+
+In the console, the **HuskyLens** panel selects the mode and learns or names
+IDs. **Show on video** draws its boxes over the Pi camera picture
+(`/api/huskylens`, polled 8×/s). Known IDs are green, unlearned ones amber.
+The HuskyLens can't stream its own video; only its results come over the
+wire.
+
+**Tracking.** The `husky_track` node (walle_behaviors) turns the gimbal to keep
+the chosen target in the middle of the HuskyLens picture. The head ToF sits just
+under the lens, so the distance it reads is then the target's distance. You
+start it from the console: tap a box on the video, or press **Track this ID**.
+Over HTTP it's `huskyTrack id <n> | near <x> <y> | off`.
+
+Any manual gimbal move pauses tracking for 2 s. If the head turns *away* from
+the target, flip `husky_track.pan_sign` / `tilt_sign` in `walle.yaml`. While
+tracking is on, the robot doesn't fall asleep.
 
 ## 5. Installing the Pi 4 from scratch
 
@@ -271,8 +322,9 @@ The script is safe to run again. It:
    `/boot/firmware/cmdline.txt` (backup `cmdline.txt.bak-serial`) and masks
    `serial-getty@ttyS0`. The port belongs to the ESP32.
 4. adds your user to `dialout`, `video` and the other hardware groups
-5. installs the sleep-mode governor access, the power-button sudo rule and
-   the Pi Zero USB network profile (`usb0` = 192.168.7.1)
+5. installs `uhubctl`, the sleep-mode governor access, the `walle-power` sudo
+   rule (power buttons, plus USB-A port power so the lidar stops while asleep)
+   and the Pi Zero USB network profile (`usb0` = 192.168.7.1)
 6. installs the **ESP32 toolchain** (`firmware/esp32/setup_toolchain.sh`)
 7. checks out and patches `camera_ros`, runs `rosdep`, builds the workspace
 8. creates the HTTPS certificate and installs and enables both services
@@ -393,8 +445,10 @@ With the robot running (`sudo systemctl restart walle` after saving each):
 2. **IMU level and yaw sign:** `ros2 run walle_tools imu_level`.
 3. **Cliff threshold:** `ros2 run walle_tools cliff_cal`, over every floor
    type and a real edge.
-4. **Current sensor zero:** `ros2 run walle_tools current_cal`. Until then
-   the nominal values are used (1.25 V at 0 A, 33 mV/A at the ADS pin).
+4. **Current sensors:** ACS712 zero with `ros2 run walle_tools current_cal`
+   (until then: 1.25 V at 0 A, 33 mV/A at the ADS pin). INA219 zero: with the
+   charger unplugged, put the reading (about −0.002 A) in
+   `esp32.ina219.offset_a`. Live view of both: `firmware/esp32/esp.sh power`.
 5. **Battery voltage:** compare the console with a meter at the pack and set
    `power.battery.calibration` in `walle.yaml`.
 6. **Encoder counts per metre:** drive a measured distance and set
@@ -409,6 +463,7 @@ With the robot running (`sudo systemctl restart walle` after saving each):
 | Symptom | Cause and fix |
 |---|---|
 | ESP32 status `link_up: false`, but the board has power | Most likely something opened its USB port and left it in the **bootloader**. The usual culprit is a lidar driver set to probe every port (`lidar.port` must name the C1's by-id path). Fix: `firmware/esp32/esp.sh reset`, or press EN. |
+| Lidar keeps spinning while asleep | This C1 ignores "motor speed 0", so the lidar node cuts USB-A power (`lidar.usb_power_off`). `/lidar/status` → `usb_power.error` says why it failed. Usually the `walle-power` sudoers rule isn't installed. All four USB-A ports go off together, ESP32 USB included. That's harmless: it runs on UART + HAT power. Plug into the ESP32 to flash it only while the robot is awake. |
 | `Permission denied: /dev/ttyS0` | A serial login is on the port. Check `systemctl is-enabled serial-getty@ttyS0` says `masked` and `cmdline.txt` has no `console=serial0`. Reboot after changing it. |
 | Failed logins on ttyS0 in the journal | Same: the getty is reading the ESP32's frames as user names. |
 | A ToF reads NaN | The firmware restarts silent ToFs by itself (`tof_restarts` in `/esp32/status` counts it). If it stays NaN: wiring, or two sensors at the same address (XSHUT wires swapped). |

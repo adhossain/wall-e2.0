@@ -50,6 +50,18 @@ h1,h2{margin:0;font-weight:600}
   box-shadow:0 0 7px var(--phosphor)}
 .lamp.down{background:var(--alarm);box-shadow:0 0 7px var(--alarm)}
 
+/* ---------- tabs ---------- */
+.tabs{display:flex;align-items:center;gap:6px;margin:-4px 0 14px;flex-wrap:wrap}
+.tabs [role=tab]{padding:7px 16px;font-size:11px;letter-spacing:.18em;text-transform:uppercase;
+  color:var(--muted);background:transparent}
+.tabs [role=tab][aria-selected=true]{color:var(--ink);background:var(--phosphor);
+  border-color:var(--phosphor)}
+.tabs .log{margin:0 0 0 8px;flex:1 1 200px;min-width:0;overflow:hidden;text-overflow:ellipsis;
+  white-space:nowrap}
+.deck[hidden]{display:none}
+.deck.settings{grid-template-columns:repeat(2,minmax(0,1fr))}
+@media(max-width:900px){.deck.settings{grid-template-columns:1fr}}
+
 /* ---------- layout ---------- */
 .deck{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(300px,1fr);gap:14px;align-items:start}
 @media(max-width:900px){.deck{grid-template-columns:1fr}}
@@ -91,6 +103,9 @@ h1,h2{margin:0;font-weight:600}
 .gauge span{display:block;height:100%;width:0;background:var(--phosphor);transition:width .4s ease}
 .chg{margin-left:6px;padding:0 4px;border:1px solid var(--rule);border-radius:2px;letter-spacing:.1em;color:var(--muted)}
 .chg.on{color:var(--phosphor);border-color:var(--phosphor-dim)}
+.chg.out{color:var(--amber);border-color:var(--amber)}
+.amps{font-size:10px;color:var(--muted);margin-top:4px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.amps b{font-weight:normal;color:var(--phosphor)}
 .cell.warn .gauge span{background:var(--amber)}
 .cell.alarm .gauge span{background:var(--alarm)}
 
@@ -187,6 +202,26 @@ details .inner{padding-top:10px}
 select{font:inherit;color:var(--paper);background:var(--panel-2);border:1px solid var(--rule);
   border-radius:var(--radius);padding:8px}
 
+/* HuskyLens: its boxes over the video, and its panel */
+.husky-layer{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.husky-layer rect{fill:none;stroke-width:2;vector-effect:non-scaling-stroke;
+  pointer-events:all;cursor:pointer}
+.husky-layer rect.tracked{stroke-width:4}
+.husky-layer .cross{stroke:var(--paper);stroke-width:1.5;opacity:.7;vector-effect:non-scaling-stroke}
+.husky-layer line{stroke-width:2.5;vector-effect:non-scaling-stroke}
+.husky-layer .known{stroke:var(--phosphor)}
+.husky-layer .unknown{stroke:var(--amber)}
+.husky-layer text{font:600 10px ui-monospace,monospace;paint-order:stroke;stroke:#000;
+  stroke-width:3px;stroke-linejoin:round}
+.husky-layer text.known,.husky-layer circle.known{fill:var(--phosphor)}
+.husky-layer text.unknown,.husky-layer circle.unknown{fill:var(--amber)}
+.husky-learn{display:grid;grid-template-columns:64px 1fr;gap:7px;margin-top:7px}
+.husky-learn input[type=number]{font:inherit;width:100%;padding:8px 9px;color:var(--paper);
+  background:var(--panel-2);border:1px solid var(--rule);border-radius:var(--radius)}
+.husky-seen{font-size:11.5px;margin-top:7px;min-height:1.3em;color:var(--paper)}
+.husky-seen .unknown{color:var(--amber)}
+.check{display:flex;gap:7px;align-items:center;font-size:11.5px;color:var(--paper);cursor:pointer}
+
 /* hardware check list */
 .hwrow{display:grid;grid-template-columns:auto 1fr;gap:9px;align-items:baseline;
   padding:4px 0;border-bottom:1px solid var(--rule);font-size:11.5px}
@@ -274,12 +309,21 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
     </span></span>
 </header>
 
-<div class="deck">
+<nav class="tabs" role="tablist" aria-label="Console sections">
+  <button role="tab" id="tabControl" aria-controls="paneControl" aria-selected="true">Control</button>
+  <button role="tab" id="tabSettings" aria-controls="paneSettings" aria-selected="false">Settings</button>
+  <div class="log" id="log" aria-live="polite"></div>
+</nav>
+
+<!-- ============ Control tab ============ -->
+<div class="deck" id="paneControl" role="tabpanel" aria-labelledby="tabControl">
 
   <!-- ============ left column ============ -->
   <div>
     <div class="viewport">
       <img id="feed" alt="Live camera view">
+      <svg class="husky-layer" id="huskyLayer" viewBox="0 0 320 240"
+           preserveAspectRatio="xMidYMid meet" aria-hidden="true" hidden></svg>
       <div class="void" id="feedVoid" hidden></div>
       <div class="overlay">
         <span id="ovMode">mode manual</span>
@@ -290,7 +334,7 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
 
     <div class="readout" id="readout">
       <div class="cell" id="cBat"><div class="k">Battery <span class="chg" id="chg" hidden></span></div><div class="v">—<small>V</small></div>
-        <div class="gauge"><span></span></div></div>
+        <div class="gauge"><span></span></div><div class="amps" id="amps"></div></div>
       <div class="cell" id="cDist"><div class="k">Range</div><div class="v">—<small>cm</small></div></div>
       <div class="cell" id="cSpeed"><div class="k">Speed</div><div class="v">—<small>%</small></div></div>
       <div class="cell" id="cTemp"><div class="k">CPU temp</div><div class="v">—<small>&deg;C</small></div></div>
@@ -326,32 +370,10 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
           <button data-tap="cliffReset">Reset cliff latch</button>
         </div>
         <label class="note" style="display:block;margin-top:6px">
-          <input type="checkbox" id="cliffOff">
-          Disable cliff sensor (this run only &mdash; a restart turns it back on)
+          <input type="checkbox" id="guardsOff">
+          Disable all movement guards &mdash; cliff, front/rear ToF, lidar (this run only &mdash; a restart turns them back on)
         </label>
 
-        <details id="steerCalBox">
-          <summary>Calibrate steering</summary>
-          <div class="inner">
-            <p class="note" style="margin-top:0">The wheels follow each slider as you move it, and the car stops first.
-              Set <b>Centre</b> until they point straight. Set each lock just short of where the servo strains or buzzes &mdash;
-              holding it against a stop can reset the Pi. If <b>Left lock</b> turns the wheels right, swap the two lock values.</p>
-            <div class="slider"><span class="lbl">Centre</span>
-              <input type="range" id="calCenter" data-cal="center" min="1300" max="2000" step="5" value="1650">
-              <output id="calCenterOut">—</output></div>
-            <div class="slider"><span class="lbl">Left lock</span>
-              <input type="range" id="calLeft" data-cal="left" min="900" max="2100" step="10" value="1900">
-              <output id="calLeftOut">—</output></div>
-            <div class="slider"><span class="lbl">Right lock</span>
-              <input type="range" id="calRight" data-cal="right" min="900" max="2100" step="10" value="1400">
-              <output id="calRightOut">—</output></div>
-            <div class="row">
-              <button id="calSave">Save</button>
-              <button id="calRevert">Revert to saved</button>
-              <button data-tap="TS">Centre wheels</button>
-            </div>
-          </div>
-        </details>
         <p class="note">Keyboard: &uarr; &darr; drive, &larr; &rarr; steer (straightens when released), hold both to drive a turn. W A S D do the same. I J K L aim the camera, space stops everything.</p>
       </div>
     </div>
@@ -372,42 +394,7 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
         </div>
         <div id="servoReadout" class="note"></div>
 
-        <details>
-          <summary>Trim the home pose</summary>
-          <div class="inner" id="trimBox">
-            <p class="note" style="margin-top:0">Jog the camera with the arrows until it looks straight ahead, then use its current position as home. Or nudge pan and tilt a degree at a time and save. Values survive a reboot.</p>
-            <div class="row" style="margin-top:9px">
-              <button data-tap="home_here">Use current position as home</button>
-            </div>
-            <div class="row" style="margin-top:9px">
-              <button data-tap="trim_save">Save trim</button>
-              <button class="danger" data-tap="trim_reset">Reset to 90&deg;</button>
-            </div>
-          </div>
-        </details>
 
-        <details>
-          <summary>Set movement limits</summary>
-          <div class="inner">
-            <p class="note" style="margin-top:0">Jog the camera to the furthest it should go, then set that side. Stop before the gimbal touches the body. To reach past the current limits, unlock first. Each limit is saved as soon as you set it.</p>
-            <div class="row" style="margin-top:9px">
-              <button data-tap="gimbalLimit unlock">Unlock full range</button>
-              <button data-tap="gimbalLimit lock">Lock to saved limits</button>
-            </div>
-            <div class="stack" style="margin-top:9px">
-              <div class="pair"><span class="lbl">Pan</span>
-                <button data-tap="gimbalLimit left">Set left limit</button>
-                <button data-tap="gimbalLimit right">Set right limit</button></div>
-              <div class="pair"><span class="lbl">Tilt</span>
-                <button data-tap="gimbalLimit up">Set up limit</button>
-                <button data-tap="gimbalLimit down">Set down limit</button></div>
-            </div>
-            <div id="limitReadout" class="note"></div>
-            <div class="row" style="margin-top:9px">
-              <button class="danger" data-tap="gimbalLimit reset">Reset limits to defaults</button>
-            </div>
-          </div>
-        </details>
       </div>
     </div>
   </div>
@@ -488,47 +475,58 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
           <span class="tag" id="behaviourDetail">idle</span>
         </div>
 
+      </div>
+    </div>
+
+    <div class="bay">
+      <h2>HuskyLens</h2>
+      <div class="body">
+        <div class="grid2">
+          <select id="huskyMode" title="What the HuskyLens looks for">
+            <option value="face">Face recognition</option>
+            <option value="tracking">Object tracking</option>
+            <option value="objects">Object recognition</option>
+            <option value="line">Line tracking</option>
+            <option value="colour">Colour recognition</option>
+            <option value="tag">Tag (AprilTag)</option>
+            <option value="classify">Object classification</option>
+          </select>
+          <label class="check"><input type="checkbox" id="huskyShow" checked> Show on video</label>
+        </div>
+        <div class="sensors" style="margin-top:9px">
+          <span class="tag" id="huskyState">waiting</span>
+        </div>
+        <div class="husky-seen" id="huskySeen" aria-live="polite"></div>
+        <div class="grid2" style="margin-top:7px">
+          <button id="huskyTrack" title="Turn the head to keep the ID set under Learn and name in the middle of the picture">Track this ID</button>
+          <button id="huskyTrackOff">Stop tracking</button>
+        </div>
         <details>
-          <summary>Camera line settings</summary>
+          <summary>Learn and name</summary>
           <div class="inner">
-            <div class="slider"><span class="lbl">Threshold</span>
-              <input type="range" id="thresh" min="20" max="220" value="80">
-              <output id="threshOut">80</output></div>
-            <div class="slider"><span class="lbl">Row 1</span>
-              <input type="range" id="row1" min="0" max="479" value="440">
-              <output id="row1Out">440</output></div>
-            <div class="slider"><span class="lbl">Row 2</span>
-              <input type="range" id="row2" min="0" max="479" value="380">
-              <output id="row2Out">380</output></div>
-            <div class="row">
-              <button data-tap="CVFLColorSet 255">Follow white</button>
-              <button data-tap="CVFLColorSet 0">Follow black</button>
-            </div>
-            <div class="row" style="margin-top:7px">
-              <button data-tap="cvDriveOn">Motors on</button>
-              <button data-tap="cvDriveOff">Look only</button>
-            </div>
+        <div class="husky-learn" style="margin-top:0">
+          <input type="number" id="huskyId" min="1" max="255" value="1" title="ID to learn or name">
+          <input type="text" id="huskyName" maxlength="20" autocomplete="off" spellcheck="false"
+                 placeholder="name, e.g. Ayaan">
+        </div>
+        <div class="grid3" style="margin-top:7px">
+          <button id="huskyLearn" title="Learn what is inside the HuskyLens's frame box now">Learn</button>
+          <button id="huskyRename" title="Give this ID a name without re-learning">Name</button>
+          <button class="danger" id="huskyForget" title="Forget everything learned in this mode">Forget all</button>
+        </div>
+        <p class="note">Point the HuskyLens at the face or thing so it sits in the
+          frame box on its screen, then press Learn. Each mode learns its own IDs.
+          Boxes on the video come from the HuskyLens's own camera, so they sit a
+          little off from the Pi camera's picture. The box in the middle also shows
+          the head ToF's distance (it sits just under the HuskyLens lens).
+          Tap a box on the video, or press Track this ID, and the head turns to keep it
+          in the middle, so the distance is the target's. Moving the head by hand pauses
+          tracking for 2 s.</p>
           </div>
         </details>
       </div>
     </div>
 
-    <div class="bay">
-      <h2>Mapping</h2>
-      <div class="body">
-        <p class="note" style="margin-top:0" id="mapLidar">Lidar: checking…</p>
-        <div class="row">
-          <a href="/lidar" target="_blank" style="flex:1 1 auto"><button style="width:100%">Open lidar view</button></a>
-        </div>
-        <div class="row" style="margin-top:7px">
-          <button data-tap="mapRecordStart">Start recording</button>
-          <button class="danger" data-tap="mapRecordStop">Stop recording</button>
-        </div>
-        <p class="note" id="mapState">Not recording.</p>
-        <p class="note" style="margin-top:4px">Drive slowly through every room, pause at doorways, and finish where you started.</p>
-        <div id="mapRuns" class="note"></div>
-      </div>
-    </div>
 
     <div class="bay">
       <h2>Lights and sound</h2>
@@ -575,30 +573,125 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
         </div>
       </div>
     </div>
+  </div>
+</div>
 
+<!-- ============ Settings tab ============ -->
+<div class="deck settings" id="paneSettings" role="tabpanel" aria-labelledby="tabSettings" hidden>
+  <div>
     <div class="bay">
-      <h2>Remote control</h2>
+      <h2>Steering and safety</h2>
       <div class="body">
-        <p class="note" id="irStatus" style="margin-top:0">checking receiver…</p>
-        <div class="row">
-          <button id="irConfigure">Configure buttons</button>
-        </div>
-
-        <div id="irPanel" hidden>
-          <p class="note" id="irHint">
-            Press <b>Learn</b> next to an action, then press the button on your remote.
-            The robot stays still while you do this.
-          </p>
-          <div id="irRows" class="stack" style="margin-top:10px"></div>
-          <div class="row" style="margin-top:9px">
-            <button id="irSave">Save to robot</button>
-            <button id="irCancel">Cancel</button>
-            <button class="danger" id="irReset">Reset all</button>
-          </div>
-        </div>
+            <p class="note" style="margin-top:0">The wheels follow each slider as you move it, and the car stops first.
+              Set <b>Centre</b> until they point straight. Set each lock just short of where the servo strains or buzzes &mdash;
+              holding it against a stop can reset the Pi. If <b>Left lock</b> turns the wheels right, swap the two lock values.</p>
+            <div class="slider"><span class="lbl">Centre</span>
+              <input type="range" id="calCenter" data-cal="center" min="1300" max="2000" step="5" value="1650">
+              <output id="calCenterOut">—</output></div>
+            <div class="slider"><span class="lbl">Left lock</span>
+              <input type="range" id="calLeft" data-cal="left" min="900" max="2100" step="10" value="1900">
+              <output id="calLeftOut">—</output></div>
+            <div class="slider"><span class="lbl">Right lock</span>
+              <input type="range" id="calRight" data-cal="right" min="900" max="2100" step="10" value="1400">
+              <output id="calRightOut">—</output></div>
+            <div class="row">
+              <button id="calSave">Save</button>
+              <button id="calRevert">Revert to saved</button>
+              <button data-tap="TS">Centre wheels</button>
+            </div>
+          
       </div>
     </div>
 
+    <div class="bay">
+      <h2>Camera gimbal</h2>
+      <div class="body">
+        <div class="stack">
+          <div class="pair"><span class="lbl">Pan</span>
+            <button data-hold="lookleft" data-release="LRstop">Left</button>
+            <button data-hold="lookright" data-release="LRstop">Right</button></div>
+          <div class="pair"><span class="lbl">Tilt</span>
+            <button data-hold="up" data-release="UDstop">Up</button>
+            <button data-hold="down" data-release="UDstop">Down</button></div>
+        </div>
+        <details open>
+          <summary>Trim the home pose</summary>
+          <div class="inner" id="trimBox">
+            <p class="note" style="margin-top:0">Jog the camera with the arrows until it looks straight ahead, then use its current position as home. Or nudge pan and tilt a degree at a time and save. Values survive a reboot.</p>
+            <div class="row" style="margin-top:9px">
+              <button data-tap="home_here">Use current position as home</button>
+            </div>
+            <div class="row" style="margin-top:9px">
+              <button data-tap="trim_save">Save trim</button>
+              <button class="danger" data-tap="trim_reset">Reset to 90&deg;</button>
+            </div>
+          
+          </div>
+        </details>
+        <details>
+          <summary>Set movement limits</summary>
+          <div class="inner">
+            <p class="note" style="margin-top:0">Jog the camera to the furthest it should go, then set that side. Stop before the gimbal touches the body. To reach past the current limits, unlock first. Each limit is saved as soon as you set it.</p>
+            <div class="row" style="margin-top:9px">
+              <button data-tap="gimbalLimit unlock">Unlock full range</button>
+              <button data-tap="gimbalLimit lock">Lock to saved limits</button>
+            </div>
+            <div class="stack" style="margin-top:9px">
+              <div class="pair"><span class="lbl">Pan</span>
+                <button data-tap="gimbalLimit left">Set left limit</button>
+                <button data-tap="gimbalLimit right">Set right limit</button></div>
+              <div class="pair"><span class="lbl">Tilt</span>
+                <button data-tap="gimbalLimit up">Set up limit</button>
+                <button data-tap="gimbalLimit down">Set down limit</button></div>
+            </div>
+            <div id="limitReadout" class="note"></div>
+            <div class="row" style="margin-top:9px">
+              <button class="danger" data-tap="gimbalLimit reset">Reset limits to defaults</button>
+            </div>
+          
+          </div>
+        </details>
+      </div>
+    </div>
+
+    <div class="bay">
+      <h2>Camera line following</h2>
+      <div class="body">
+            <div class="slider"><span class="lbl">Threshold</span>
+              <input type="range" id="thresh" min="20" max="220" value="80">
+              <output id="threshOut">80</output></div>
+            <div class="slider"><span class="lbl">Row 1</span>
+              <input type="range" id="row1" min="0" max="479" value="440">
+              <output id="row1Out">440</output></div>
+            <div class="slider"><span class="lbl">Row 2</span>
+              <input type="range" id="row2" min="0" max="479" value="380">
+              <output id="row2Out">380</output></div>
+            <div class="row">
+              <button data-tap="CVFLColorSet 255">Follow white</button>
+              <button data-tap="CVFLColorSet 0">Follow black</button>
+            </div>
+            <div class="row" style="margin-top:7px">
+              <button data-tap="cvDriveOn">Motors on</button>
+              <button data-tap="cvDriveOff">Look only</button>
+            </div>
+          
+      </div>
+    </div>
+    <div class="bay">
+      <h2>Diagnostics</h2>
+      <div class="body">
+        <div class="row">
+          <button data-tap="i2c_scan">Scan I2C</button>
+          <button data-tap="imu_calibrate">Level IMU</button>
+          <button id="healthBtn">Check hardware</button>
+        </div>
+        <div id="healthList"></div>
+        <p class="note" id="meta"></p>
+      </div>
+    </div>
+  </div>
+
+  <div>
     <div class="bay">
       <h2>Network</h2>
       <div class="body">
@@ -638,16 +731,42 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
     </div>
 
     <div class="bay">
-      <h2>Diagnostics</h2>
+      <h2>Remote control</h2>
       <div class="body">
+        <p class="note" id="irStatus" style="margin-top:0">checking receiver…</p>
         <div class="row">
-          <button data-tap="i2c_scan">Scan I2C</button>
-          <button data-tap="imu_calibrate">Level IMU</button>
-          <button id="healthBtn">Check hardware</button>
+          <button id="irConfigure">Configure buttons</button>
         </div>
-        <div id="healthList"></div>
-        <div class="log" id="log"></div>
-        <p class="note" id="meta"></p>
+
+        <div id="irPanel" hidden>
+          <p class="note" id="irHint">
+            Press <b>Learn</b> next to an action, then press the button on your remote.
+            The robot stays still while you do this.
+          </p>
+          <div id="irRows" class="stack" style="margin-top:10px"></div>
+          <div class="row" style="margin-top:9px">
+            <button id="irSave">Save to robot</button>
+            <button id="irCancel">Cancel</button>
+            <button class="danger" id="irReset">Reset all</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="bay">
+      <h2>Mapping</h2>
+      <div class="body">
+        <p class="note" style="margin-top:0" id="mapLidar">Lidar: checking…</p>
+        <div class="row">
+          <a href="/lidar" target="_blank" style="flex:1 1 auto"><button style="width:100%">Open lidar view</button></a>
+        </div>
+        <div class="row" style="margin-top:7px">
+          <button data-tap="mapRecordStart">Start recording</button>
+          <button class="danger" data-tap="mapRecordStop">Stop recording</button>
+        </div>
+        <p class="note" id="mapState">Not recording.</p>
+        <p class="note" style="margin-top:4px">Drive slowly through every room, pause at doorways, and finish where you started.</p>
+        <div id="mapRuns" class="note"></div>
       </div>
     </div>
   </div>
@@ -898,19 +1017,20 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
     send($("powerBtn").textContent === "Wake" ? "wake" : "sleep");
   });
 
-  /* ---------- temporary cliff-guard switch ---------- */
+  /* ---------- temporary "all guards off" switch ---------- */
   // The robot owns the state; the box follows telemetry, except for a moment
   // after a click so a poll in flight cannot flip it back.
-  let cliffTogglePending = 0;
-  $("cliffOff").addEventListener("change", async (event) => {
+  let guardsTogglePending = 0;
+  $("guardsOff").addEventListener("change", async (event) => {
     const off = event.target.checked;
-    if(off && !confirm("Disable the cliff sensor? The car will drive off edges. "
-                       + "It stays off until you untick this or the robot restarts.")){
+    if(off && !confirm("Disable ALL movement guards? Nothing will stop the car: not "
+                       + "the cliff sensor, the front/rear ToF or the lidar. You steer "
+                       + "on your own judgement until you untick this or the robot restarts.")){
       event.target.checked = false;
       return;
     }
-    cliffTogglePending = Date.now() + 2500;
-    await send(off ? "cliffGuard off" : "cliffGuard on");
+    guardsTogglePending = Date.now() + 2500;
+    await send(off ? "guards off" : "guards on");
   });
 
   /* ---------- trim rows, built from the servo list ---------- */
@@ -1398,13 +1518,21 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
       const level = battery.percent <= 15 ? "alarm" : (battery.percent <= 35 ? "warn" : null);
       setCell("cBat", (battery.voltage ?? 0).toFixed(2), "V", level);
       $("cBat").querySelector(".gauge span").style.width = (battery.percent || 0) + "%";
-      // Charging badge from the ACS712 on A3. Hidden until it is calibrated:
-      // a guess here would be worse than no indicator.
+      // Badge: charging = current coming in from the charger (INA219), so the
+      // robot's own draw can't flip it. Below: net battery current (+ = into
+      // the pack), charger in, robot load. Voltage: the INA219 when present.
       const chg = $("chg");
       chg.hidden = battery.charging == null;
       chg.classList.toggle("on", battery.charging === true);
-      chg.textContent = battery.charging ? "⚡ charging" : "on battery";
-      chg.title = battery.current_a == null ? "" : `${battery.current_a} A (+ = into the pack)`;
+      chg.classList.toggle("out", battery.charging === false);
+      chg.textContent = battery.charging ? "⚡ charging" : "discharging";
+      const amp = (x) => x == null ? "—" : `${x > 0 ? "+" : ""}${Number(x).toFixed(2)} A`;
+      const parts = [];
+      if (battery.current_a != null) parts.push(`net <b>${amp(battery.current_a)}</b>`);
+      if (battery.charger_a != null) parts.push(`in ${Number(battery.charger_a).toFixed(2)}`);
+      if (battery.load_a != null) parts.push(`load ${Number(battery.load_a).toFixed(2)}`);
+      $("amps").innerHTML = parts.join(" · ");
+      $("cBat").title = `voltage from ${battery.voltage_source || "?"}; net = charger in − robot load, + = into the battery`;
 
       setCell("cDist", data.distance == null ? "—" : Math.round(data.distance), "cm",
               data.distance != null && data.distance < 15 ? "warn" : null);
@@ -1482,12 +1610,16 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
 
       const cliff = data.cliff || {};
       const warn = $("cliffWarn");
+      const guardsOff = cliff.guards_off === true;
       const guardOff = cliff.guard === false;
-      if(Date.now() > cliffTogglePending) $("cliffOff").checked = guardOff;
-      warn.classList.toggle("on", Boolean(guardOff || cliff.bypassed || cliff.latched));
-      if(guardOff){
-        warn.textContent = "⚠ Cliff sensor DISABLED from the console — no fall "
-          + "protection. Untick “Disable cliff sensor” or restart to turn it back on.";
+      if(Date.now() > guardsTogglePending) $("guardsOff").checked = guardsOff;
+      warn.classList.toggle("on", Boolean(guardsOff || guardOff || cliff.bypassed || cliff.latched));
+      if(guardsOff){
+        warn.textContent = "\u26a0 ALL MOVEMENT GUARDS OFF \u2014 cliff, ToF and lidar will not "
+          + "stop the car. Untick \u201cDisable all movement guards\u201d or restart to turn them back on.";
+      }else if(guardOff){
+        warn.textContent = "\u26a0 Cliff sensor DISABLED (cliffGuard off) \u2014 no fall "
+          + "protection. Restart, or send cliffGuard on, to turn it back on.";
       }else if(cliff.latched && !cliff.bypassed){
         warn.textContent = cliff.detected
           ? "\u26a0 CLIFF AHEAD \u2014 forward is blocked. Reverse away from the edge."
@@ -1538,6 +1670,7 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
       $("meta").textContent = `${data.ip}  ·  RAM ${Math.round(data.ram)}%  ·  LEDs ${(data.leds||{}).mode||"?"}`;
       const power = data.power || {};
       const asleep = power.mode === "sleep";
+      robotAsleep = asleep;
       $("powerBtn").textContent = asleep ? "Wake" : "Sleep";
       $("sleepBanner").classList.toggle("on", asleep);
       if(asleep){
@@ -1558,8 +1691,185 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
       }
     }
   }
+  // Asleep, the robot has little news and every request costs it CPU at
+  // 600 MHz: ask every 2 s instead of 0.6 s. Any control wakes it anyway, and
+  // the next answer brings the fast rate back.
+  let robotAsleep = false, lastPoll = 0;
   poll();
-  setInterval(poll, 600);
+  setInterval(() => {
+    if (robotAsleep && Date.now() - lastPoll < 2000) return;
+    lastPoll = Date.now();
+    poll();
+  }, 600);
+
+  /* ---- tabs: Control / Settings ------------------------------------- */
+  const tabs = {control: [$("tabControl"), $("paneControl")],
+                settings: [$("tabSettings"), $("paneSettings")]};
+  function showTab(name, remember = true){
+    if (!tabs[name]) name = "control";
+    for (const [key, [tab, pane]] of Object.entries(tabs)){
+      const on = key === name;
+      tab.setAttribute("aria-selected", on ? "true" : "false");
+      pane.hidden = !on;
+    }
+    if (remember){
+      try { localStorage.setItem("tab", name); } catch (e) {}
+      history.replaceState(null, "", name === "control" ? location.pathname : "#" + name);
+    }
+  }
+  for (const [key, [tab]] of Object.entries(tabs)){
+    tab.addEventListener("click", () => showTab(key));   // no arrow keys: they drive the car
+  }
+  let firstTab = location.hash.slice(1);
+  if (!tabs[firstTab]) { try { firstTab = localStorage.getItem("tab") || "control"; } catch (e) { firstTab = "control"; } }
+  showTab(firstTab, false);
+
+  /* ---- HuskyLens: panel + boxes over the video ---------------------- */
+  const husky = {layer: $("huskyLayer"), mode: $("huskyMode"), show: $("huskyShow"),
+                 state: $("huskyState"), seen: $("huskySeen"), id: $("huskyId"),
+                 name: $("huskyName"), editingMode: 0, lastLearned: -1};
+  try { husky.show.checked = localStorage.getItem("huskyShow") !== "0"; } catch (e) {}
+  const SVG = "http://www.w3.org/2000/svg";
+  function svg(tag, attrs, text){
+    const el = document.createElementNS(SVG, tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+    if (text !== undefined) el.textContent = text;
+    return el;
+  }
+  function huskyLabel(o){ return o.name || (o.id ? "ID " + o.id : "?"); }
+  // The head ToF sits just under the HuskyLens lens, so its distance belongs to the box
+  // in the middle of the picture: the one covering the centre, or nearest to it
+  // within the ToF's ~27 degree cone (about +-70 px of the HuskyLens's 320).
+  function centreObject(objects){
+    let best = null, bestD = 70;
+    for (const o of objects){
+      if (o.kind !== "block") continue;
+      const covers = Math.abs(o.x - 160) <= o.w / 2 && Math.abs(o.y - 120) <= o.h / 2;
+      const d = covers ? 0 : Math.hypot(o.x - 160, o.y - 120);
+      if (d <= bestD){ best = o; bestD = d; }
+    }
+    return best;
+  }
+  function distanceText(data, o){
+    return data.head_cm != null && o === data.centre ? ` · ${Math.round(data.head_cm)} cm` : "";
+  }
+  function drawHusky(data){
+    const layer = husky.layer;
+    layer.replaceChildren();
+    layer.hidden = !husky.show.checked || !data.available;
+    if (layer.hidden) return;
+    data.centre = centreObject(data.objects || []);
+    const track = data.track || {};
+    if (track.target != null){
+      layer.appendChild(svg("line", {x1: 152, y1: 120, x2: 168, y2: 120, class: "cross"}));
+      layer.appendChild(svg("line", {x1: 160, y1: 112, x2: 160, y2: 128, class: "cross"}));
+    }
+    const tracked = track.target == null ? null : track.target === "position" ? data.centre
+      : (data.objects || []).find((o) => o.kind === "block" && o.id === track.target);
+    for (const o of data.objects || []){
+      const cls = o.id ? "known" : "unknown";
+      if (o.kind === "arrow"){
+        layer.appendChild(svg("line", {x1: o.x, y1: o.y, x2: o.w, y2: o.h, class: cls}));
+        layer.appendChild(svg("circle", {cx: o.w, cy: o.h, r: 4, class: cls}));
+        continue;
+      }
+      const x = o.x - o.w / 2, y = o.y - o.h / 2;
+      const rect = svg("rect", {x, y, width: o.w, height: o.h,
+                                class: cls + (o === tracked ? " tracked" : "")});
+      rect.dataset.id = o.id; rect.dataset.x = o.x; rect.dataset.y = o.y;
+      layer.appendChild(rect);
+      layer.appendChild(svg("text", {x: x + 2, y: y > 12 ? y - 3 : y + o.h + 11, class: cls},
+                            huskyLabel(o) + distanceText(data, o)));
+    }
+  }
+  function showHusky(data){
+    drawHusky(data);
+    if (!data.available){
+      husky.state.textContent = data.error || "not available";
+      husky.seen.textContent = "";
+      return;
+    }
+    if (Date.now() > husky.editingMode && data.mode) husky.mode.value = data.mode;
+    const tr = data.track || {};
+    const trackText = tr.target == null ? "" : ` · tracking ${tr.name || (tr.target === "position"
+      ? "tapped box" : "ID " + tr.target)}: ${tr.state}` +
+      (tr.state === "centred" && tr.head_cm != null ? ` ${Math.round(tr.head_cm)} cm` : "");
+    husky.state.textContent = `${data.mode} mode${data.applied ? "" : " (switching)"} · ` +
+                              `${data.learned} learned · ${(data.objects || []).length} in view` + trackText;
+    const objects = data.objects || [];
+    if (!data.centre) data.centre = centreObject(objects);
+    husky.seen.replaceChildren(...(objects.length ? objects.map((o, i) => {
+      const span = document.createElement("span");
+      span.className = o.id ? "" : "unknown";
+      span.textContent = (i ? "  ·  " : "") + (o.id ? huskyLabel(o) : "unlearned") +
+                         (o.kind === "arrow" ? " line" : ` @ ${o.x},${o.y}`) + distanceText(data, o);
+      return span;
+    }) : [document.createTextNode("nothing in view")]));
+    // Suggest the next free ID after a new one is learned.
+    if (data.learned !== husky.lastLearned && document.activeElement !== husky.id){
+      husky.lastLearned = data.learned;
+      husky.id.value = Math.min(255, (data.learned || 0) + 1);
+    }
+  }
+  let huskyBusy = false, huskySlowAt = 0;
+  async function pollHusky(){
+    if (huskyBusy || document.hidden) return;
+    if (robotAsleep && Date.now() < huskySlowAt) return;     // asleep: ~1 Hz is all it sends
+    // Fast only while the boxes are on; the panel alone is fine at ~1 Hz.
+    if (!husky.show.checked && Date.now() < huskySlowAt) return;
+    huskySlowAt = Date.now() + 1000;
+    huskyBusy = true;
+    try { showHusky(await (await fetch("/api/huskylens")).json()); }
+    catch (err) { husky.layer.hidden = true; }
+    finally { huskyBusy = false; }
+  }
+  setInterval(pollHusky, 125);
+  husky.show.addEventListener("change", () => {
+    try { localStorage.setItem("huskyShow", husky.show.checked ? "1" : "0"); } catch (e) {}
+    if (!husky.show.checked) husky.layer.hidden = true;
+  });
+  husky.mode.addEventListener("change", () => {
+    husky.editingMode = Date.now() + 3000;    // don't snap back before it applies
+    husky.lastLearned = -1;
+    send("husky mode " + husky.mode.value);
+  });
+  const huskyName = () => husky.name.value.replace(/[^\x20-\x7E]|[,*$]/g, "").trim().slice(0, 20);
+  $("huskyLearn").addEventListener("click", async () => {
+    const id = parseInt(husky.id.value, 10);
+    if (!(id >= 1 && id <= 255)) { say("HuskyLens ID must be 1-255."); return; }
+    const r = await send(`husky learn ${id} ${huskyName()}`.trim());
+    if (r && r.status !== "error") say(`HuskyLens: learning ID ${id}${huskyName() ? " as " + huskyName() : ""}.`);
+  });
+  $("huskyRename").addEventListener("click", async () => {
+    const id = parseInt(husky.id.value, 10);
+    if (!(id >= 1 && id <= 255)) { say("HuskyLens ID must be 1-255."); return; }
+    const r = await send(`husky name ${id} ${huskyName()}`.trim());
+    if (r && r.status !== "error") say(huskyName() ? `ID ${id} is now ${huskyName()}.` : `Name of ID ${id} cleared.`);
+  });
+  husky.layer.addEventListener("click", async (event) => {
+    const rect = event.target.closest("rect");
+    if (!rect) return;
+    event.stopPropagation();
+    const id = parseInt(rect.dataset.id, 10);
+    const r = await send(id > 0 ? `huskyTrack id ${id}` : `huskyTrack near ${rect.dataset.x} ${rect.dataset.y}`);
+    if (r && r.status !== "error") say(id > 0 ? `Tracking ID ${id}: the head keeps it centred.`
+                                              : "Tracking that box: the head keeps it centred.");
+  });
+  $("huskyTrack").addEventListener("click", async () => {
+    const id = parseInt(husky.id.value, 10);
+    if (!(id >= 1 && id <= 255)) { say("HuskyLens ID must be 1-255."); return; }
+    const r = await send(`huskyTrack id ${id}`);
+    if (r && r.status !== "error") say(`Tracking ID ${id}: the head keeps it centred.`);
+  });
+  $("huskyTrackOff").addEventListener("click", async () => {
+    const r = await send("huskyTrack off");
+    if (r && r.status !== "error") say("HuskyLens tracking off.");
+  });
+  $("huskyForget").addEventListener("click", async () => {
+    if (!confirm(`Forget everything the HuskyLens learned in ${husky.mode.value} mode?`)) return;
+    const r = await send("husky forget");
+    if (r && r.status !== "error") say("HuskyLens: forgot this mode's IDs.");
+  });
 })();
 
 /* ---- two-way audio -------------------------------------------------- */

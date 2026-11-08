@@ -24,6 +24,7 @@ from __future__ import annotations
 import glob
 import json
 import math
+import queue
 import socket
 import subprocess
 import threading
@@ -40,6 +41,7 @@ from std_msgs.msg import String
 from std_srvs.srv import Trigger
 
 from walle_hardware.node_util import (LATCHED, POWER_REQUEST, POWER_TOPIC, SENSOR, dumps,
+                                      slow_when_asleep,
                                       watch_static_yaw)
 from walle_interfaces.msg import DriveCommand, GimbalCommand
 
@@ -54,7 +56,7 @@ try:
 except ImportError:  # pragma: no cover
     psutil = None
 
-STATUS_NODES = ("base", "imu", "power", "sonar", "esp32", "gimbal", "lidar", "leds", "buzzer",
+STATUS_NODES = ("husky_track", "base", "imu", "power", "sonar", "esp32", "gimbal", "lidar", "leds", "buzzer",
                 "ir_remote", "oled", "behaviours", "vision", "scan_filter")
 STATUS_STALE_S = 5.0
 # camera_ros FrameDurationLimits tops out at 1040311 us: about one frame a
@@ -190,6 +192,11 @@ class Bridge(SkillsMixin, Node):
         self.buzzer_pub = self.create_publisher(String, "/buzzer/command", 10)
         self.ui_state_pub = self.create_publisher(String, "/walle/ui_state", LATCHED)
         self.gimbal_limit_pub = self.create_publisher(String, "/gimbal/limit", 10)
+        self.husky_pub = self.create_publisher(String, "/huskylens/command", 10)
+        self.husky_track_pub = self.create_publisher(String, "/husky_track/command", 10)
+        self.husky: dict | None = None
+        self.husky_at = 0.0
+        self.create_subscription(String, "/huskylens/results", self._on_husky, 10)
 
         for name in STATUS_NODES:
             self.create_subscription(String, f"/{name}/status",
@@ -206,6 +213,8 @@ class Bridge(SkillsMixin, Node):
             OnDemand(self, CompressedImage, "/camera/image_raw/compressed",
                      lambda m: self._on_frame("camera", m), latest, 5.0),
         ]
+        self._ir_queue: queue.Queue[str] = queue.Queue()
+        threading.Thread(target=self._ir_worker, name="ir-keys", daemon=True).start()
         self.create_subscription(String, "/ir/key", self._on_ir_key, 10)
         self.create_subscription(String, "/vision/motion", self._on_motion, 10)
 
@@ -235,7 +244,9 @@ class Bridge(SkillsMixin, Node):
         self.power_pub.publish(String(data="awake"))
         self.create_subscription(String, POWER_REQUEST,
                                  lambda m: self.wake(m.data or "request"), 10)
-        self.create_timer(0.1, self._drive_tick)
+        # Asleep there is no manual driving (sleep() stops it, any command wakes):
+        # 1 Hz is plenty, and 10 wake-ups a second at 600 MHz were not free.
+        slow_when_asleep(self, self.create_timer(0.1, self._drive_tick), 1.0)
         self.create_timer(1.0, self._slow_tick)
 
     def _on_params(self, params) -> SetParametersResult:
@@ -300,6 +311,8 @@ class Bridge(SkillsMixin, Node):
         self._say(self.behaviour_pub, mode)
 
     def gimbal(self, mode: int, pan: float = NAN, tilt: float = NAN, speed: float = 0.0) -> None:
+        # A hand on the gimbal wins: HuskyLens tracking holds still until it's let go.
+        self.husky_track_pub.publish(String(data="pause"))
         self.gimbal_pub.publish(GimbalCommand(mode=mode, pan=float(pan), tilt=float(tilt),
                                               speed=float(speed)))
 
@@ -320,6 +333,25 @@ class Bridge(SkillsMixin, Node):
         self.scan_at = time.monotonic()
         pitch, roll = self.imu_tilt
         self.recorder.note_scan(max(abs(pitch), abs(roll)) > config.MAP_TILT_LIMIT_DEG)
+
+    def _on_husky(self, msg: String) -> None:
+        try:
+            self.husky, self.husky_at = json.loads(msg.data), time.monotonic()
+        except ValueError:
+            pass
+
+    def husky_view(self) -> dict:
+        """The latest HuskyLens results for the console's overlay (polled ~8 Hz)."""
+        if self.husky is None:
+            return {"available": False, "error": "no results from the HuskyLens yet"}
+        age = time.monotonic() - self.husky_at
+        view = dict(self.husky)
+        view["available"] = age < 1.5
+        view["error"] = "" if age < 1.5 else f"no results for {age:.0f} s"
+        if age >= 1.5:
+            view["objects"] = []
+        view["track"] = self.node_status("husky_track") or {"state": "off", "target": None}
+        return view
 
     def _on_imu(self, msg: Imu) -> None:
         q = msg.orientation
@@ -388,8 +420,22 @@ class Bridge(SkillsMixin, Node):
         self.buzzer("beep")
 
     def _on_ir_key(self, msg: String) -> None:
+        # Commands run on their own thread, in order: some block (a service call,
+        # nmcli), and the executor is single-threaded -- a blocking call here
+        # would stall every other callback, or wait forever on its own reply.
+        self._ir_queue.put(msg.data)
+
+    def _ir_worker(self) -> None:
+        while True:
+            data = self._ir_queue.get()
+            try:
+                self._handle_ir_key(data)
+            except Exception as exc:          # noqa: BLE001 -- keep the remote working
+                self.get_logger().warning(f"IR key failed: {exc!r}")
+
+    def _handle_ir_key(self, data: str) -> None:
         try:
-            key = json.loads(msg.data)
+            key = json.loads(data)
         except ValueError:
             return
         action, pressed = key.get("action", ""), bool(key.get("pressed"))
@@ -517,6 +563,9 @@ class Bridge(SkillsMixin, Node):
             return f"mode {self.mode()}"
         if self.recorder.recording:
             return "recording a map"
+        track = self.node_status("husky_track")
+        if track.get("target") is not None:
+            return "HuskyLens tracking"
         return ""
 
     def sleep(self, reason: str = "requested") -> dict:
@@ -718,7 +767,8 @@ class Bridge(SkillsMixin, Node):
 
         cliff = dict(power.get("cliff") or {"enabled": True, "healthy": False,
                                             "fault": "power node not running"})
-        cliff.update({"guard": self.cliff_guard_on(),
+        cliff.update({"guards_off": bool(base.get("guards_off")),
+                      "guard": self.cliff_guard_on(),
                       "latched": base.get("cliff", {}).get("latched", False),
                       "blocks_forward": base.get("cliff", {}).get("blocks_forward", True)})
 
@@ -825,10 +875,18 @@ class Bridge(SkillsMixin, Node):
             item("Battery voltage", battery.get("present"),
                  f"{battery.get('voltage')} V ({battery.get('percent')}%)" if battery.get("present")
                  else "no reading" if battery else "power node not running"),
-            item("Current sensor (ACS712)", battery.get("current_a") is not None,
-                 (f"{battery.get('current_a')} A, "
-                  + {True: "charging", False: "discharging"}.get(battery.get("charging"), "unknown"))
-                 if battery.get("current_a") is not None else "no reading"),
+            item("Load current (ACS712)", battery.get("load_a") is not None
+                 or (battery.get("current_line") == "battery" and battery.get("current_a") is not None),
+                 (f"robot draws {battery.get('load_a')} A" if battery.get("load_a") is not None
+                  else f"pack {battery.get('current_a')} A" if battery.get("current_a") is not None
+                  else "no reading")),
+            item("Charger current (INA219)", devices.get("ina219") and battery.get("charger_a") is not None,
+                 (f"{battery.get('charger_a')} A in, {battery.get('charger_v')} V, "
+                  + {True: "charging", False: "not charging"}.get(battery.get("charging"), "unknown")
+                  + (f"; battery net {battery.get('current_a'):+} A"
+                     if battery.get("current_a") is not None else ""))
+                 if battery.get("charger_a") is not None else esp_missing if not devices.get("ina219")
+                 else "no reading"),
             item("Wheel encoders", enc.get("available"),
                  "; ".join(f"{k}: {v}" for k, v in (enc.get("blocked") or {}).items())
                  or (f"L {enc['counts']['left']}  R {enc['counts']['right']} counts"
@@ -837,7 +895,8 @@ class Bridge(SkillsMixin, Node):
                  f"channel {steering.get('channel')}, "
                  f"{base.get('motors', {}).get('steer_deg', 0):.0f} deg" if steering
                  else "base node not running"),
-            item("Cliff sensor", (not cliff.get("enabled", True)) or cliff.get("healthy"),
+            item("Cliff sensor", (not cliff.get("enabled", True)) or cliff.get("healthy")
+                 or cliff.get("fault") == "paused while asleep",
                  "disabled in config" if cliff.get("enabled") is False
                  else (cliff.get("fault") or f"{cliff.get('voltage')} V") if cliff
                  else "power node not running"),
@@ -852,8 +911,11 @@ class Bridge(SkillsMixin, Node):
             detail = (esp_missing if not found else side.get("fault")
                       or f"{side.get('distance', 0):.0f} cm")
             items.append(item(label, ok, detail))
+        husky = esp.get("huskylens") or {}
         items.append(item("HuskyLens", devices.get("huskylens"),
-                          "answers on I2C 0x32" if devices.get("huskylens") else esp_missing))
+                          f"{husky.get('mode', '?')} mode, {husky.get('learned', 0)} learned, "
+                          f"{husky.get('seen', 0)} in view" if devices.get("huskylens")
+                          else esp_missing))
         items += [
             item("Lidar", lidar.get("available"),
                  lidar.get("fault") or (f"{lidar.get('rate_hz')} Hz" if lidar
@@ -1154,6 +1216,26 @@ def _cliff_guard(b: Bridge, argument: str):
     return result
 
 
+def _guards(b: Bridge, argument: str):
+    """guards on|off: every movement guard -- cliff, front/rear ToF, lidar,
+    stall -- for this run only, so the driver can squeeze through a tight spot
+    on their own judgement. A live parameter on the base node, never saved:
+    a restart always brings them back."""
+    word = argument.strip()
+    if word not in ("on", "off"):
+        return {"status": "error", "message": "guards takes on or off"}
+    enabled = word == "on"
+    error = b.set_params("base", {"guards.off": not enabled})
+    if error:
+        return {"status": "error", "message": error}
+    if enabled:
+        b.call_trigger("/base/cliff_reset")   # no stale latch from while they were off
+    b.last_event = ("movement guards ON" if enabled else
+                    "ALL MOVEMENT GUARDS OFF (cliff, ToF, lidar) until you switch them back on or restart")
+    b.get_logger().warning(b.last_event)
+    return {"status": "ok", "guards": enabled}
+
+
 # system <action>: the console's power menu. The commands match the sudoers
 # rule walle_bringup installs (sudoers/walle-power) word for word.
 SYSTEM_ACTIONS = {
@@ -1229,6 +1311,26 @@ def _cv_number(word: str):
             return {"status": "error", "message": "expected a number"}
         b.vision(f"{word} {value}")
     return handler
+
+
+def _husky(b: Bridge, argument: str):
+    """husky mode <face|tracking|objects|line|colour|tag|classify> | learn <id> [name] |
+    name <id> <name> | forget -- passed to the esp32 node."""
+    words = argument.split()
+    if not words or words[0] not in ("mode", "learn", "name", "forget"):
+        return {"status": "error", "message": "husky mode|learn|name|forget ..."}
+    b.husky_pub.publish(String(data=argument))
+    return {"status": "ok"}
+
+
+def _husky_track(b: Bridge, argument: str):
+    """huskyTrack id <n> | near <x> <y> | off -- the gimbal keeps that HuskyLens
+    target in the middle of the picture (and in the head ToF's beam)."""
+    words = argument.split()
+    if not words or words[0] not in ("id", "near", "off"):
+        return {"status": "error", "message": "huskyTrack id <n> | near <x> <y> | off"}
+    b.husky_track_pub.publish(String(data=argument))
+    return {"status": "ok"}
 
 
 def _scan(_b: Bridge):
@@ -1356,11 +1458,14 @@ PREFIX = {
     "lights_solid": _lights_solid,
     "gimbalLimit": _gimbal_limit,
     "cliffGuard": _cliff_guard,
+    "guards": _guards,
     "system": _system,
     "profile": lambda b, a: (threading.Thread(target=profiler.run, args=(float(a or 20),),
                                               daemon=True).start(),
                              {"status": "ok", "message": "profiling; see ~/.walle/profile.txt"})[1],
     "brightness": _brightness,
+    "husky": _husky,
+    "huskyTrack": _husky_track,
     "CVFLColorSet": _cv_number("line_color"),
     "CVFLL1": _cv_number("line_row_1"),
     "CVFLL2": _cv_number("line_row_2"),

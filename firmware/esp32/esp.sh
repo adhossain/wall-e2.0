@@ -7,6 +7,7 @@
 #   esp.sh flash  [sketch]    compile and write to the ESP32
 #   esp.sh monitor            show the ESP32's serial output (Ctrl-C to quit)
 #   esp.sh enc                live encoder counts on one line (needs the diag sketch)
+#   esp.sh power              live INA219 / ACS712 / pack voltage on one line (walle firmware)
 #   esp.sh reset              restart the ESP32 into its firmware (not the bootloader)
 #
 # Sketches live next to this script: firmware/esp32/<name>/<name>.ino
@@ -122,6 +123,34 @@ except KeyboardInterrupt:
     print()
 PY
         ;;
+    power)
+        port="$(pick_port)"
+        exec python3 - "$port" <<'PY'
+import serial, sys
+s = serial.Serial(); s.port = sys.argv[1]; s.baudrate = 115200; s.timeout = 1; s.exclusive = True
+s.dtr = False; s.rts = False; s.open()
+print("Live power readings (Ctrl-C to quit). Needs the walle firmware.")
+print("INA219 = charger line (+ = into the battery), ACS712 = robot load, pack = voltage sensor on A0")
+ina = acs = pack = None
+try:
+    while True:
+        p = s.readline().decode(errors="replace").strip().split("*")[0].split(",")
+        if p[0] == "$P" and len(p) == 3:
+            ina = (int(p[1]) / 100.0, int(p[2]) / 1000.0)      # mA (0.1 ohm), V at VIN-
+        elif p[0] == "$A" and len(p) == 4:
+            a0, a1 = int(p[1]), int(p[2])
+            pack = a0 * 5 / 1000.0 if a0 >= 0 else None
+            acs = (a1 / 1000.0 - 1.25) / 0.033 if a1 >= 0 else None   # nominal zero, 33 mV/A at the pin
+        else:
+            continue
+        line = "  INA219 " + (f"{ina[0]:+8.1f} mA  VIN- {ina[1]:5.2f} V" if ina else "   (none)          ")
+        line += "   ACS712 load " + (f"{acs:5.2f} A" if acs is not None else "  -  ")
+        line += "   pack " + (f"{pack:4.2f} V" if pack is not None else " - ")
+        sys.stdout.write("\r" + line + "   "); sys.stdout.flush()
+except KeyboardInterrupt:
+    print()
+PY
+        ;;
     reset)
         port="$(pick_port)"
         # EN low via RTS with GPIO0 (DTR) released, then let go: a normal boot.
@@ -133,7 +162,7 @@ print("ESP32 restarted")
 PY
         ;;
     *)
-        sed -n '3,16p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '3,17p' "$0" | sed 's/^# \{0,1\}//'
         exit 1
         ;;
 esac

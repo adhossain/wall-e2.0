@@ -143,6 +143,7 @@ power:
     i2c_bus: 1
     address: 72                    # 0x48, local chips only
     battery:
+      source: ina219               # pack voltage from the INA219 (VIN- on BMS P+); adc = the divider below
       channel: 0
       divider_top: 30000.0         # "Voltage Sensor" module: 30k/7.5k (x5) on the raw pack
       divider_bottom: 7500.0
@@ -158,19 +159,24 @@ power:
       confirm_samples: 4
       max_plausible_v: 1.70
       noise_limit_fraction: 0.10
-      # The cliff sensor now runs off the ESP32's 5 V buck, not the sagging
-      # Pi rail, so a low pack no longer corrupts it. The guard only switches
-      # OFF where the buck itself would drop out.
-      min_battery_v: 6.00
+      # The cliff sensor runs off the 5 V buck converter, a steady 5 V whatever
+      # the pack does, so a low battery can't corrupt it: the guard stays ON
+      # at any voltage and there is no low-battery cliff warning.
+      low_battery_bypass: false
+      min_battery_v: 6.00          # only used if low_battery_bypass is true
       restore_battery_v: 6.20
     current:
       channel: 1                   # ACS712ELC-30A via 10k/10k: zero 1.25 V, 33 mV/A at the pin
+      line: load                   # ACS712 between battery and robot; charging comes from the INA219
 
 # Sensor board link. Pi /dev/ttyS0 (GPIO14/15) <-> ESP32 D23/D14.
 esp32:
   ros__parameters:
     port: /dev/ttyS0
     baud: 115200
+    ina219:
+      shunt_ohms: 0.1              # stock R100, in the charger line
+      offset_a: 0.0                # REDO: reading with the charger unplugged (~ -0.002)
     tof:
       max_m: 4.0                   # VL53L1X long mode
       field_of_view_deg: 27.0
@@ -215,6 +221,12 @@ lidar:
     frame_id: laser
     bins: 720
     range_max: 12.0
+    # This C1 ignores "motor speed 0", so asleep the node cuts the Pi 4's
+    # USB-A port power instead (uhubctl; needs the walle-power sudoers rule).
+    # Ganged: the ESP32's USB goes off too -- it runs on UART + HAT power.
+    # The Pi Zero's USB-C link (hub 3) is not touched.
+    usb_power_off: true
+    usb_hubs: "2,1-1"
 
 scan_filter:
   ros__parameters:
@@ -343,3 +355,15 @@ web:
       max_drive_cm: 100            # longest single drive Claude may ask for
       max_speed: 50                # throttle cap for Claude's drives, %
       max_explore_s: 60
+
+husky_track:
+  ros__parameters:
+    # Turns the gimbal to keep a HuskyLens target in the middle of its picture,
+    # which also puts it in the head ToF's beam (the ToF sits under the lens).
+    kp: 0.05                    # deg per px of error; lower if it overshoots/wobbles
+    kd: 0.004
+    max_step_deg: 6.0
+    deadband_px: 12.0
+    pan_sign: 1.0               # flip to -1.0 if the head turns AWAY from the target
+    tilt_sign: 1.0
+    pause_s: 2.0                # after a manual gimbal move

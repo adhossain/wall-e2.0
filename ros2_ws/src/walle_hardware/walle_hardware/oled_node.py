@@ -15,13 +15,13 @@ import socket
 import subprocess
 import time
 
-from sensor_msgs.msg import BatteryState, Range
+from sensor_msgs.msg import BatteryState
 from std_msgs.msg import Bool, String, UInt8MultiArray
 from rclpy.node import Node
 
 from .drivers import i2c
 from .drivers.oled import OledPanel
-from .node_util import LATCHED, OK, SENSOR, WARN, StatusPublisher, declare, run, watch_power_mode
+from .node_util import LATCHED, OK, WARN, StatusPublisher, declare, run, watch_power_mode
 
 try:
     from PIL import Image, ImageDraw, ImageFont
@@ -96,8 +96,10 @@ class OledNode(Node):
         self.message_until = 0.0
         self.status = StatusPublisher(self, self.panel.controller)
         self.create_subscription(BatteryState, "/battery", self._on_battery, 10)
-        self.create_subscription(Range, "/range/front", self._on_range, SENSOR)
-        self.create_subscription(Range, "/range/rear", self._on_rear, SENSOR)
+        # The bumper distances from the esp32 node's status (2 Hz), not the
+        # Range topics (27 Hz each): the screen redraws once a second, and 55
+        # callbacks a second for it were ~10% of a core.
+        self.create_subscription(String, "/sonar/status", self._on_sonar, LATCHED)
         self.create_subscription(String, "/walle/ui_state", self._on_ui, LATCHED)
         self.create_subscription(String, "/oled/message", self._on_message, 10)
         if self.panel.available:
@@ -119,11 +121,19 @@ class OledNode(Node):
     def _on_battery(self, msg: BatteryState) -> None:
         self.battery = msg
 
-    def _on_range(self, msg: Range) -> None:
-        self.distance = msg.range * 100.0       # inf = nothing in range, nan = no data
+    def _on_sonar(self, msg: String) -> None:
+        try:
+            status = json.loads(msg.data)
+        except ValueError:
+            return
 
-    def _on_rear(self, msg: Range) -> None:
-        self.rear = msg.range * 100.0
+        def cm(side: dict | None) -> float:
+            # inf = nothing in range, nan = no data -- as the Range topics said
+            side = side or {}
+            if side.get("distance") is not None:
+                return float(side["distance"])
+            return math.inf if str(side.get("fault", "")).startswith("no echo") else math.nan
+        self.distance, self.rear = cm(status.get("front")), cm(status.get("rear"))
 
     def _on_ui(self, msg: String) -> None:
         try:

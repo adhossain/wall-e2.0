@@ -53,7 +53,7 @@ from . import steering as geo
 from .drivers import i2c, pca9685
 from .drivers.quadrature import Encoders
 from .node_util import (ERROR, OK, POWER_REQUEST, SENSOR, WARN, StatusPublisher, declare,
-                        dumps, run, watch_power_mode, watch_static_yaw)
+                        dumps, run, slow_when_asleep, watch_power_mode, watch_static_yaw)
 
 class _WheelCount:
     def __init__(self) -> None:
@@ -145,6 +145,10 @@ DEFAULTS = {
     "status_hz": 5.0,
     # -- cliff guard
     "cliff.guard": True,
+    # The console's "disable all movement guards" switch: cliff, front/rear
+    # ToF, lidar and stall all let commands through. Live only, never saved --
+    # a restart always brings every guard back.
+    "guards.off": False,
     "cliff.stale_s": 0.5,
     "cliff.clear_reverse_m": 0.05,
     "cliff.latch_fallback_s": 10.0,
@@ -356,7 +360,7 @@ class BaseNode(Node):
         watch_power_mode(self, self._on_power)
 
         self.control_timer = self.create_timer(1.0 / self.p.control_hz, self._tick)
-        self.create_timer(1.0 / self.p.status_hz, self._publish_status)
+        slow_when_asleep(self, self.create_timer(1.0 / self.p.status_hz, self._publish_status), 2.0)
 
         self._write_steering(0.0)
         self._output(0.0, 0.0)
@@ -518,7 +522,11 @@ class BaseNode(Node):
         if self.sleeping:
             # Ask for a wake and drop this command: the sensors are paused,
             # and the guards would refuse it anyway until they are back.
-            self.wake_pub.publish(String(data=f"wake {source}"))
+            # Not for a stop: the bridge sends one as it falls asleep, and if
+            # it lands after the sleep message it used to wake the robot again.
+            if self.cmd_speed or self.cmd_steer_fraction:
+                self.wake_pub.publish(String(data=f"wake {source}"))
+            self.cmd_speed = self.cmd_angle = self.cmd_steer_fraction = 0.0
             return
         self.cmd_source = source
         self.cmd_time = time.monotonic()
@@ -638,7 +646,7 @@ class BaseNode(Node):
         from an edge on this car. A single reading below the threshold is
         enough -- refusing on a stray sample costs nothing; letting one
         through at a table edge costs the robot."""
-        if not self.p.cliff_guard or speed <= 0:
+        if self.p.guards_off or not self.p.cliff_guard or speed <= 0:
             return ""
         if self.cliff is None or time.monotonic() - self.cliff[1] > self.p.cliff_stale_s:
             return "cliff sensor silent -- cannot see the floor"
@@ -707,7 +715,7 @@ class BaseNode(Node):
         looks straight through glass -- so whichever reports the SMALLER
         clearance wins, and either one can stop the car.
         """
-        if not self.p.collision_guard or speed == 0:
+        if self.p.guards_off or not self.p.collision_guard or speed == 0:
             return ""
         which = "front" if speed > 0 else "rear"
         limit = self.p.collision_min_cm + self._stopping_cm(speed)
@@ -857,7 +865,7 @@ class BaseNode(Node):
                     "ignoring it until it changes")
 
     def _stall_blocks(self, speed: float) -> str:
-        if not self.p.stall_guard or not self.stalled or not speed:
+        if self.p.guards_off or not self.p.stall_guard or not self.stalled or not speed:
             return ""
         if (1 if speed > 0 else -1) == self._stall_direction:
             return "stalled against something the sensors cannot see -- try the other way"
@@ -1135,6 +1143,7 @@ class BaseNode(Node):
                          "x": round(self.x, 3), "y": round(self.y, 3),
                          "heading_deg": round(math.degrees(self.theta), 1),
                          "distance_m": round(self.travelled, 2)},
+            "guards_off": bool(self.p.guards_off),
             "cliff": {"latched": self.latched, "guard": bool(self.p.cliff_guard),
                       "blocks_forward": bool(self._cliff_blocks(1.0)),
                       "reason": self._cliff_blocks(1.0)},

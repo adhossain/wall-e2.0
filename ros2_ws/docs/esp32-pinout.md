@@ -202,7 +202,14 @@ At 5 V it reads 2.5 V at 0 A, so A1 sits at 1.25 V; at 30 A, A1 stays below
 | GND | GND |
 | analog OUT | ADS1115 A2 (it reads at most ~1.7 V: safe) |
 
-### INA219 (reserved for later)
+### INA219: charger current (fitted 2026-11-08)
+
+Stock module, stock 0.1 Ω (R100) shunt: ±3.2 A, enough for a 2 A charger.
+VCC 3V3, GND, SDA GPIO21, SCL GPIO22 (address 0x40). **VIN+ ← charger
+socket +, VIN- → BMS P+** (where the ACS712's IP+ joins). The ACS712 now
+sits between BMS P+ and the HAT and reads only the robot's load.
+
+### INA219 as a pack sensor (the original plan, not used)
 
 When it replaces the ACS712 and the voltage sensor module:
 
@@ -255,6 +262,11 @@ The firmware only ever pulls XSHUT low or leaves it floating; it never
 drives it high.
 
 ### HuskyLens (on the pan/tilt head)
+
+The head VL53L1X is mounted on the HuskyLens's lower tab, between its two mounting
+holes: about 2.5 cm under the HuskyLens lens, facing the same way. Its distance is
+the distance to whatever is in the middle of the HuskyLens picture. The console
+labels the centre box with it, and "find the son" will use it.
 
 | HuskyLens wire | In I2C mode | ESP32 |
 |---|---|---|

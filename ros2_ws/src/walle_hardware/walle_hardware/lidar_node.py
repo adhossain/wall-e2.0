@@ -16,6 +16,14 @@ Points on the robot itself are KEPT here (range_min is tiny), because the
 self-mask tool needs to see them. scan_filter removes them and publishes
 /scan_filtered, which is what the guards and behaviours use.
 
+Asleep, the driver stops the scan and sends "motor speed 0", but this C1
+ignores that and keeps spinning while it has 5 V. So with usb_power_off set,
+the node also switches the Pi 4's USB-A port power off (uhubctl, via the
+walle-power sudoers rule) and back on at wake; the driver then finds the
+lidar again once it re-enumerates. The four USB-A ports are ganged: the
+ESP32's USB (flashing only -- it runs on the UART and HAT power) goes off
+too. Hub 3, the USB-C port of the Pi Zero audio link, is never touched.
+
 The forward offset is NOT applied here. It is the yaw of the laser frame in
 the URDF (T-004), so every consumer gets it through TF.
 """
@@ -23,6 +31,7 @@ the URDF (T-004), so every consumer gets it through TF.
 from __future__ import annotations
 
 import math
+import subprocess
 import threading
 import time
 
@@ -41,7 +50,39 @@ DEFAULTS = {
     "range_max": 12.0,          # C1 spec: 12 m on white, ~6 m on black
     "blind_window": 20,         # rotations (~2 s) used to judge blind sectors
     "status_hz": 1.0,
+    "usb_power_off": False,     # cut USB-A power while asleep (see above)
+    "usb_hubs": "2,1-1",        # uhubctl -l targets: Pi 4 USB3 + USB2 (VL805)
 }
+
+
+class UsbPower:
+    """Switches the USB-A ports with uhubctl. Never raises: a failure is
+    kept in .error and the lidar just keeps spinning, as before."""
+
+    def __init__(self, hubs: str, logger) -> None:
+        self.hubs = [h.strip() for h in hubs.split(",") if h.strip()]
+        self.log = logger
+        self.on = None
+        self.error = ""
+
+    def set(self, on: bool) -> bool:
+        action = "on" if on else "off"
+        errors = []
+        for hub in (reversed(self.hubs) if on else self.hubs):
+            try:
+                done = subprocess.run(["sudo", "-n", "/usr/sbin/uhubctl", "-l", hub, "-a", action],
+                                      capture_output=True, text=True, timeout=10)
+                if done.returncode != 0:
+                    errors.append(f"hub {hub}: {(done.stderr or done.stdout).strip()[-120:]}")
+            except Exception as exc:          # noqa: BLE001
+                errors.append(f"hub {hub}: {exc}")
+        self.error = "; ".join(errors)
+        if self.error:
+            self.log.warning(f"USB power {action}: {self.error}")
+        else:
+            self.on = on
+            self.log.info(f"USB-A power {action}")
+        return not self.error
 
 
 class LidarNode(Node):
@@ -55,11 +96,33 @@ class LidarNode(Node):
         self._coverage: list[set[int]] = []
         self.rotations = 0
         self.points = 0
+        self.usb = UsbPower(self.p.usb_hubs, self.get_logger()) if self.p.usb_power_off else None
+        if self.usb:
+            self.usb.set(True)          # a restart while asleep may have left them off
+        self._power_lock = threading.Lock()
         self.driver = Lidar(self._on_rotation, self.p.port)
         self.driver.start()
-        watch_power_mode(self, lambda sleeping: self.driver.pause() if sleeping
-                         else self.driver.resume())
+        watch_power_mode(self, self._on_power)
         self.create_timer(1.0 / self.p.status_hz, self._publish_status)
+
+    def _on_power(self, sleeping: bool) -> None:
+        if self.usb is None:
+            self.driver.pause() if sleeping else self.driver.resume()
+            return
+        # uhubctl takes a second or two: keep it off the executor thread.
+        threading.Thread(target=self._switch, args=(sleeping,), daemon=True).start()
+
+    def _switch(self, sleeping: bool) -> None:
+        with self._power_lock:
+            if sleeping:
+                self.driver.pause()
+                deadline = time.monotonic() + 3.0      # let it close the port cleanly
+                while self.driver._ser is not None and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.usb.set(False)
+            else:
+                self.usb.set(True)
+                self.driver.resume()
 
     def _on_rotation(self, t_start: float, t_end: float, samples: list) -> None:
         bins = self.p.bins
@@ -151,6 +214,8 @@ class LidarNode(Node):
             "resyncs": self.driver.resyncs,
             "info": self.driver.info,
             "blind": self.blind_sectors(),
+            "usb_power": None if self.usb is None else
+            {"on": self.usb.on, "error": self.usb.error},
         }
         if not self.driver.available:
             level = ERROR
@@ -160,6 +225,8 @@ class LidarNode(Node):
 
     def shutdown(self) -> None:
         self.driver.shutdown()
+        if self.usb and self.usb.on is False:
+            self.usb.set(True)          # never leave the ports dead behind us
 
 
 def main(args=None) -> None:

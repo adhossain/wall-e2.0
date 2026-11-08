@@ -75,6 +75,7 @@ def generate_launch_description():
              parameters=[params], respawn=True, respawn_delay=5.0,
              condition=IfCondition(LaunchConfiguration("start_camera")), output="screen"),
         hw("walle_behaviors", "vision", condition=IfCondition(LaunchConfiguration("camera"))),
+        hw("walle_behaviors", "husky_track"),          # HuskyLens target -> gimbal
 
         hw("walle_web", "web", condition=IfCondition(LaunchConfiguration("web"))),
     ])

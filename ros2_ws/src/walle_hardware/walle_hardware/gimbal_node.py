@@ -113,17 +113,32 @@ class GimbalNode(Node):
         self._last_joint_angles = None
         self._last_joint_pub = 0.0
         self.tick_timer = self.create_timer(1.0 / self.p.rate_hz, self._tick)
+        # Full rate only while a servo is moving; settled, the loop idles at
+        # 1 Hz (the joint keep-alive) and any command kicks it straight back.
+        self._fast_ns = self.tick_timer.timer_period_ns
+        self._fast = True
+        self._asleep = False
         # Asleep the servos keep holding the camera -- the video feed stays
         # on -- but the 50 Hz loop and its joint_states stop.
         watch_power_mode(self, self._on_power)
         self.create_timer(1.0 / self.p.status_hz, self._publish_status)
 
     def _on_power(self, sleeping: bool) -> None:
+        self._asleep = sleeping
         if sleeping:
             self.tick_timer.cancel()
         else:
-            self._previous = time.monotonic()      # no giant dt on the first step
-            self.tick_timer.reset()
+            self._fast = False
+            self._kick()
+
+    def _kick(self) -> None:
+        """Something may move: back to full rate, starting now."""
+        if self._asleep or (self._fast and not self.tick_timer.is_canceled()):
+            return
+        self._fast = True
+        self._previous = time.monotonic()          # no giant dt on the first step
+        self.tick_timer.timer_period_ns = self._fast_ns
+        self.tick_timer.reset()
 
     # -- travel limits ---------------------------------------------------------
     # Set from the web UI by jogging to an edge and pressing "set left limit"
@@ -156,6 +171,7 @@ class GimbalNode(Node):
         calibration.update("gimbal_limits", limits)
 
     def _on_limit(self, msg: String) -> None:
+        self._kick()
         word = msg.data.strip()
         if word in ("left", "right", "up", "down"):
             axis = self.axes["pan" if word in ("left", "right") else "tilt"]
@@ -215,6 +231,7 @@ class GimbalNode(Node):
             self.get_logger().error(f"servo write failed: {exc}", throttle_duration_sec=5.0)
 
     def _on_cmd(self, msg: GimbalCommand) -> None:
+        self._kick()
         values = {"pan": msg.pan, "tilt": msg.tilt}
         if msg.mode == GimbalCommand.JOG:
             speed = msg.speed or self.p.jog_speed
@@ -274,6 +291,11 @@ class GimbalNode(Node):
             if abs(new - axis.angle) >= 0.05:
                 axis.angle = new
                 self._write(axis, new)
+        moving = any(a.jog or abs(a.target - a.angle) >= 0.05 for a in self.axes.values())
+        if not moving and self._fast:
+            self._fast = False
+            self.tick_timer.timer_period_ns = 1_000_000_000
+            self.tick_timer.reset()
 
         # Only when the camera moved, plus a 1 Hz keep-alive: a still gimbal
         # publishing at 50 Hz cost every /joint_states subscriber CPU.
@@ -291,6 +313,7 @@ class GimbalNode(Node):
         self.joint_pub.publish(joints)
 
     def _srv_save_home(self, _req, res):
+        self._kick()
         values = {str(a.channel): round(a.home, 1) for a in self.axes.values()}
         path = calibration.update("servo_home", values)
         for axis in self.axes.values():
@@ -300,6 +323,7 @@ class GimbalNode(Node):
         return res
 
     def _srv_reset_home(self, _req, res):
+        self._kick()
         for axis in self.axes.values():
             axis.home = axis.clamp(90.0)
             axis.angle = axis.target = axis.home

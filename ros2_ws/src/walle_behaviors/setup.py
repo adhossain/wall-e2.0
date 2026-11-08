@@ -22,6 +22,7 @@ setup(
             "behaviours = walle_behaviors.behaviours_node:main",
             "vision = walle_behaviors.vision_node:main",
             "scan_filter = walle_behaviors.scan_filter_node:main",
+            "husky_track = walle_behaviors.husky_track_node:main",
         ],
     },
 )

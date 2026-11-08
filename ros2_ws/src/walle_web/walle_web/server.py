@@ -6,6 +6,7 @@ page, the phone page, the lidar page and any scripts written against
     /                    control panel        /simple   phone driving page
     /lidar               lidar viewer         /video_feed  MJPEG stream
     /api/command         one command          /api/telemetry, /api/health
+    /api/huskylens       HuskyLens results
     /api/ir/*  /api/wifi/*  /api/audio/*  /api/maps  /api/lidar/scan
 """
 
@@ -95,6 +96,11 @@ def api_commands():
 @app.route("/api/telemetry")
 def api_telemetry():
     return jsonify(bridge.telemetry())
+
+
+@app.route("/api/huskylens")
+def api_huskylens():
+    return jsonify(bridge.husky_view())
 
 
 @app.route("/api/health")

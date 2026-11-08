@@ -34,7 +34,7 @@ sudo apt-get update
 sudo apt-get install -y --no-install-recommends \
     python3-smbus2 python3-lgpio python3-spidev python3-serial python3-pil \
     python3-numpy python3-opencv python3-flask python3-psutil python3-websockets \
-    python3-yaml i2c-tools openssl espeak-ng python3-cffi python3-srt python3-tqdm \
+    python3-yaml i2c-tools uhubctl openssl espeak-ng python3-cffi python3-srt python3-tqdm \
     ros-jazzy-rplidar-ros ros-jazzy-laser-filters \
     ros-jazzy-cv-bridge ros-jazzy-rosbag2-storage-mcap python3-colcon-common-extensions
 ok "packages installed"
@@ -94,7 +94,7 @@ sudo systemd-tmpfiles --create /etc/tmpfiles.d/walle-cpufreq.conf && ok "governo
 # The console's Restart service / Restart Pi / Shut down buttons: sudo for
 # exactly those three commands, checked by visudo before it goes live.
 if sudo visudo -cf "$BRINGUP/sudoers/walle-power" >/dev/null; then
-  sudo install -m 440 "$BRINGUP/sudoers/walle-power" /etc/sudoers.d/walle-power && ok "power buttons allowed"
+  sudo install -m 440 "$BRINGUP/sudoers/walle-power" /etc/sudoers.d/walle-power && ok "power buttons + lidar USB power allowed"
 fi
 
 step "Pi Zero USB link (usb0, 192.168.7.1/24, no gateway)"

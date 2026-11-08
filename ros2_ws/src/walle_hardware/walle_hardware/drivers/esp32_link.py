@@ -10,14 +10,23 @@ ESP32 -> Pi
     $T,<id>,<mm>,<status>                 each ToF reading: h head, f front, r rear;
                                           VL53L1X range status, 254 = read timeout
     $A,<a0_mV>,<a1_mV>,<a3_mV>            4 Hz: ADS1115 pin voltages, before dividers
-    $I,<fw>,<uptime_s>,<flags>,<badL>,<badR>,<rx_bad>[,<tof_restarts>]
+    $P,<shunt_uV>,<bus_mV>                10 Hz: INA219 in the charger line (fw 4): shunt
+                                          voltage (+ = into the battery) and the voltage at VIN-
+    $I,<fw>,<uptime_s>,<flags>,<badL>,<badR>,<rx_bad>[,<tof_restarts>[,<quiet>]]
                                           1 Hz: flags bits 0 ADS, 1 head ToF, 2 front ToF,
-                                          3 rear ToF, 4 OLED, 5 HuskyLens (ToF bits: a reading
-                                          in the last 1.5 s); tof_restarts from fw 3
+                                          3 rear ToF, 4 OLED, 5 HuskyLens, 6 INA219 (ToF bits: a reading
+                                          in the last 1.5 s); tof_restarts from fw 3, quiet fw 7
+    $H,<algo>,<frame>,<learned>,<n>[,<k>,<id>,<x>,<y>,<w>,<h>]*n
+                                          ~10 Hz (fw 6): HuskyLens results. algo = mode the Pi
+                                          last set (-1 none), k b = block (centre x,y, size
+                                          w,h), k a = arrow (origin x,y -> target), 320x240
 
 Pi -> ESP32
     $D,<page>,<256 hex chars>             one 128-byte OLED page
     $O,<0|1>                              OLED off / on
+    $K,<algo>  $L,<id>  $F  $N,<id>,<name>  HuskyLens: mode, learn, forget all, screen name
+    $Z,<0|1>                              quiet mode while the robot sleeps (fw 7): slower
+                                          frames; lapses 15 s after the last $Z,1
 
 Pure Python and no ROS, so it is unit-tested on its own (test/test_esp32_link.py).
 """
@@ -31,7 +40,7 @@ from dataclasses import dataclass, field
 
 log = logging.getLogger(__name__)
 
-FLAG_NAMES = ("ads", "tof_head", "tof_front", "tof_rear", "oled", "huskylens")
+FLAG_NAMES = ("ads", "tof_head", "tof_front", "tof_rear", "oled", "huskylens", "ina219")
 TOF_IDS = {"h": "head", "f": "front", "r": "rear"}
 TOF_TIMEOUT = 254
 
@@ -83,6 +92,28 @@ class Info:
     bad_right: int = 0
     rx_bad: int = 0
     tof_restarts: int = 0
+    quiet: bool = False
+
+
+HUSKY_MODES = ("face", "tracking", "objects", "line", "colour", "tag", "classify")
+
+
+@dataclass
+class HuskyObject:
+    kind: str                   # "block" or "arrow"
+    id: int                     # 0 = seen, not learned
+    x: int                      # block: centre; arrow: origin
+    y: int
+    w: int                      # block: size; arrow: target x, y
+    h: int
+
+
+@dataclass
+class Husky:
+    algo: int
+    frame: int
+    learned: int
+    objects: list
 
 
 class Parser:
@@ -132,11 +163,18 @@ class Parser:
         if kind == "A" and len(f) == 4:
             volts = [None if int(v) < 0 else int(v) / 1000.0 for v in f[1:]]
             return "analog", {0: volts[0], 1: volts[1], 3: volts[2]}
-        if kind == "I" and len(f) in (7, 8):
+        if kind == "P" and len(f) == 3:
+            return "charger", (int(f[1]) / 1e6, int(f[2]) / 1000.0)    # shunt V, bus V
+        if kind == "H" and len(f) >= 5 and len(f) == 5 + 6 * int(f[4]):
+            objects = [HuskyObject("block" if f[i] == "b" else "arrow", *map(int, f[i + 1:i + 6]))
+                       for i in range(5, len(f), 6)]
+            return "husky", Husky(int(f[1]), int(f[2]), int(f[3]), objects)
+        if kind == "I" and len(f) in (7, 8, 9):
             flags = int(f[3])
             return "info", Info(int(f[1]), int(f[2]),
                                 {name: bool(flags >> bit & 1) for bit, name in enumerate(FLAG_NAMES)},
-                                int(f[4]), int(f[5]), int(f[6]), int(f[7]) if len(f) == 8 else 0)
+                                int(f[4]), int(f[5]), int(f[6]), int(f[7]) if len(f) >= 8 else 0,
+                                len(f) == 9 and f[8] == "1")
         return None
 
 
@@ -155,7 +193,11 @@ def oled_frames(buffer: bytes, previous: bytes | None = None) -> list[bytes]:
 class Link:
     """Owns the serial port: a reader thread that calls on_event(kind, value)
     for each frame, and write() for frames going the other way. Reopens the
-    port if it goes away."""
+    port if it goes away, or after SILENT_S without a byte: while the ESP32
+    is being flashed or held in reset its TX line misbehaves, and the Pi's
+    mini UART was seen to stay silent afterwards until the port was reopened."""
+
+    SILENT_S = 3.0
 
     def __init__(self, port: str, baud: int, on_event) -> None:
         self.port = port
@@ -165,6 +207,7 @@ class Link:
         self.error = ""
         self.connected = False
         self.last_frame = 0.0
+        self.reopens = 0
         self._serial = None
         self._lock = threading.Lock()
         self._running = True
@@ -179,13 +222,14 @@ class Link:
 
     def _loop(self) -> None:
         buffer = b""
+        last_data = time.monotonic()
         while self._running:
             if self._serial is None:
                 try:
                     self._serial = self._open()
                     self.connected = True
-                    self.error = ""
                     buffer = b""
+                    last_data = time.monotonic()
                 except Exception as exc:          # noqa: BLE001 -- keep retrying, say why
                     self.connected = False
                     self.error = f"{self.port}: {exc}"
@@ -198,7 +242,14 @@ class Link:
                 self._close()
                 continue
             if not chunk:
+                if time.monotonic() - last_data > self.SILENT_S:
+                    self.error = f"{self.port}: no data for {self.SILENT_S:.0f} s, reopening"
+                    self.reopens += 1
+                    self._close()
+                    time.sleep(0.5)
                 continue
+            last_data = time.monotonic()
+            self.error = ""
             buffer += chunk
             *lines, buffer = buffer.split(b"\n")
             if len(buffer) > 1024:                # no newline in a long while: noise

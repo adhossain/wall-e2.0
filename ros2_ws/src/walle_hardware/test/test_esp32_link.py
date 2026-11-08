@@ -32,12 +32,24 @@ def test_parser_events():
     kind, info = p.feed(encode("I,1,42,47,0,3,0").decode())
     assert kind == "info" and info.uptime_s == 42 and info.bad_right == 3
     assert info.devices == {"ads": True, "tof_head": True, "tof_front": True,
-                            "tof_rear": True, "oled": False, "huskylens": True}
+                            "tof_rear": True, "oled": False, "huskylens": True,
+                            "ina219": False}
+
+
+def test_charger_frame():
+    assert Parser().feed(encode("P,19465,6620").decode()) == ("charger", (0.019465, 6.62))
 
 
 def test_info_with_tof_restarts():
     _, info = Parser().feed(encode("I,3,10,63,0,0,0,2").decode())
     assert info.firmware == 3 and info.tof_restarts == 2
+
+
+def test_info_with_quiet_flag():
+    _, info = Parser().feed(encode("I,7,10,63,0,0,0,2,1").decode())
+    assert info.firmware == 7 and info.tof_restarts == 2 and info.quiet
+    _, info = Parser().feed(encode("I,7,10,63,0,0,0,2,0").decode())
+    assert not info.quiet
 
 
 def test_missing_cliff_reading_is_none():
@@ -69,3 +81,17 @@ def test_oled_frames_only_changed_pages():
     fields = decode(frames[0].decode())
     assert fields[0] == "D" and fields[1] == "3" and len(fields[2]) == 256
     assert fields[2][10:12] == "FF"
+
+
+def test_husky_frame():
+    kind, h = Parser().feed(encode("H,0,12,2,2,b,1,160,120,40,50,a,0,10,230,150,20").decode())
+    assert kind == "husky" and (h.algo, h.frame, h.learned) == (0, 12, 2)
+    assert [(o.kind, o.id, o.x, o.y, o.w, o.h) for o in h.objects] == [
+        ("block", 1, 160, 120, 40, 50), ("arrow", 0, 10, 230, 150, 20)]
+
+
+def test_husky_frame_empty_and_malformed():
+    _, h = Parser().feed(encode("H,-1,3,0,0").decode())
+    assert h.algo == -1 and h.objects == []
+    p = Parser()
+    assert p.feed(encode("H,0,1,0,2,b,1,1,1,1,1").decode()) is None    # says 2, carries 1

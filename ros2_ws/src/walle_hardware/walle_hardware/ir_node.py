@@ -30,6 +30,7 @@ from rclpy.node import Node
 
 from . import calibration
 from .drivers import gpio
+from .drivers.gpio_edges import EdgeWatcher
 from .drivers.ir_decoder import IrDecoder
 from .node_util import OK, WARN, StatusPublisher, declare, dumps, run
 
@@ -93,22 +94,32 @@ class IrNode(Node):
         self._last_emit = 0.0
         self._lock = threading.RLock()
         self._callback = None
+        self._watcher = None
+        self.edge_source = ""
         self.decoder = IrDecoder(self._dispatch, self._repeat)
 
         self.pub = self.create_publisher(String, "/ir/key", 10)
         self.status = StatusPublisher(self, f"IR receiver GPIO{self.p.pin}")
         self.add_on_set_parameters_callback(self._on_params)
+        # Edges from the kernel, event-driven: lgpio's alert thread polls ~870
+        # times a second even with no remote in use. lgpio stays as the fallback.
         try:
-            handle = gpio.chip()
-            lgpio = gpio.lgpio
-            lgpio.gpio_claim_alert(handle, self.p.pin, lgpio.BOTH_EDGES)
-            self._callback = lgpio.callback(
-                handle, self.p.pin, lgpio.BOTH_EDGES,
-                lambda _c, _g, level, tick: self.decoder.edge(level, tick) if level <= 1 else None)
-            self.available = True
-        except Exception as exc:
-            self.error = gpio.explain(exc)
-            self.get_logger().info(f"IR receiver unavailable: {self.error}")
+            self._watcher = EdgeWatcher(self.p.pin, self.decoder.edge, consumer="walle-ir")
+            self.available, self.edge_source = True, "kernel line events"
+        except OSError as exc:
+            self.get_logger().info(f"IR: kernel line events unavailable ({exc}), using lgpio")
+        if not self.available:
+            try:
+                handle = gpio.chip()
+                lgpio = gpio.lgpio
+                lgpio.gpio_claim_alert(handle, self.p.pin, lgpio.BOTH_EDGES)
+                self._callback = lgpio.callback(
+                    handle, self.p.pin, lgpio.BOTH_EDGES,
+                    lambda _c, _g, level, tick: self.decoder.edge(level, tick) if level <= 1 else None)
+                self.available, self.edge_source = True, "lgpio"
+            except Exception as exc:
+                self.error = gpio.explain(exc)
+                self.get_logger().info(f"IR receiver unavailable: {self.error}")
         # A plain thread, idle on an Event until a key is held: an rclpy
         # timer at 20 Hz cost CPU every second the remote sat unused.
         self._held = threading.Event()
@@ -207,6 +218,7 @@ class IrNode(Node):
             "last_action": self.last_action,
             "press_id": self.press_id,
             "keymap": {f"0x{c:03X}": a for c, a in sorted(self.keymap.items())},
+            "edge_source": self.edge_source,
             "actions": ACTIONS,
             "labels": ACTION_LABELS,
         }
@@ -215,12 +227,14 @@ class IrNode(Node):
     def shutdown(self) -> None:
         self._running = False
         self._held.set()
+        if self._watcher is not None:
+            self._watcher.close()
         if self._callback is not None:
             try:
                 self._callback.cancel()
             except Exception:
                 pass
-        gpio.free(self.p.pin)
+            gpio.free(self.p.pin)
 
 
 def main(args=None) -> None:

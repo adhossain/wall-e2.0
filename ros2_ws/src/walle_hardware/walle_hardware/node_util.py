@@ -16,12 +16,13 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import time
 from types import SimpleNamespace
 
 import rclpy
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
-from rclpy.executors import ExternalShutdownException
+from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import String
@@ -33,14 +34,32 @@ SENSOR = QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT)
 OK, WARN, ERROR = DiagnosticStatus.OK, DiagnosticStatus.WARN, DiagnosticStatus.ERROR
 
 
+def make_executor():
+    """rclpy's EventsExecutor by default: it queues ready entities from the
+    middleware in C++ instead of re-building a Python wait set on every wake-up,
+    which is most of what a callback costs on the Pi -- same callbacks, same
+    rates, less CPU. Still marked experimental in Jazzy, so
+    WALLE_EXECUTOR=single (in walle.service's environment) brings back the
+    standard SingleThreadedExecutor."""
+    if os.environ.get("WALLE_EXECUTOR", "events") == "events":
+        try:
+            from rclpy.experimental import EventsExecutor
+            return EventsExecutor()
+        except Exception:              # noqa: BLE001 -- older rclpy: the standard one
+            pass
+    return SingleThreadedExecutor()
+
+
 def run(node_factory, args=None) -> None:
     """Spin one node until Ctrl-C or launch shuts it down, then call its
     shutdown() -- which talks to hardware only, so it still works after the
     ROS context has gone."""
     rclpy.init(args=args)
     node = node_factory()
+    executor = make_executor()
+    executor.add_node(node)
     try:
-        rclpy.spin(node)
+        executor.spin()
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
@@ -94,6 +113,24 @@ def watch_power_mode(node: Node, on_change) -> None:
     node.create_subscription(String, POWER_TOPIC, callback, LATCHED)
 
 
+def slow_when_asleep(node: Node, timer, asleep_period_s: float) -> None:
+    """Stretch a timer to asleep_period_s while the robot sleeps; back to its
+    own period the moment it wakes. Every rclpy wake-up rebuilds the wait set,
+    which at the 600 MHz sleep clock costs several ms -- a 10 Hz timer with
+    nothing to do was ~5% of a core. Awake, nothing changes."""
+    registry = getattr(node, "_walle_slow_timers", None)
+    if registry is None:
+        registry = node._walle_slow_timers = []
+
+        def on_change(sleeping: bool) -> None:
+            for t, awake_ns, asleep_ns in registry:
+                t.timer_period_ns = asleep_ns if sleeping else awake_ns
+                if not t.is_canceled():
+                    t.reset()           # the new period counts from now
+        watch_power_mode(node, on_change)
+    registry.append((timer, timer.timer_period_ns, int(asleep_period_s * 1e9)))
+
+
 # -- fixed transforms ------------------------------------------------------------
 # The guards only need the lidar's yaw on the robot, which never changes. A
 # tf2 TransformListener would also take every /tf message (odometry, ~20 Hz)
@@ -143,13 +180,31 @@ class StatusPublisher:
         self._diag = node.create_publisher(DiagnosticArray, "/diagnostics", 10)
         self._last_diag = 0.0
         self._last_level = None
+        self._last_status = 0.0
+        self._status_level = None
+        # Asleep, nobody is watching closely: send at most every SLEEP_STATUS_S
+        # (sooner if the level changes). Seventeen nodes at 2-5 Hz cost the web
+        # bridge most of a core at the 600 MHz sleep clock. Awake: unchanged.
+        self.sleeping = False
+        watch_power_mode(node, self._on_power)
+
+    SLEEP_STATUS_S = 2.0          # well inside the bridge's 5 s staleness limit
+    SLEEP_DIAG_S = 10.0
+
+    def _on_power(self, sleeping: bool) -> None:
+        self.sleeping = sleeping
 
     def publish(self, status: dict, level: int = OK, message: str = "") -> None:
+        now = time.monotonic()
+        if (self.sleeping and level == self._status_level
+                and now - self._last_status < self.SLEEP_STATUS_S):
+            return
+        self._last_status, self._status_level = now, level
         self._status.publish(String(data=dumps(status)))
         # Diagnostics at most once a second (or at once when the level
         # changes): fourteen nodes at their status rates made ~55 msg/s.
-        now = time.monotonic()
-        if level == self._last_level and now - self._last_diag < 1.0:
+        if level == self._last_level and now - self._last_diag < (
+                self.SLEEP_DIAG_S if self.sleeping else 1.0):
             return
         self._last_diag, self._last_level = now, level
         diag = DiagnosticStatus(level=level, name=f"walle/{self.name}",
