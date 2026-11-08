@@ -54,6 +54,8 @@ class EdgeWatcher:
         self.fd = struct.unpack_from("=i", req, _REQUEST_SIZE - 4)[0]
         if self.fd <= 0:
             raise OSError(f"GPIO{pin}: kernel returned no line handle")
+        self.dropped = 0               # edges the kernel lost (its queue overflowed)
+        self._last_seq = None
         self._running = True
         self._thread = threading.Thread(target=self._loop, name=f"gpio{pin}-edges", daemon=True)
         self._thread.start()
@@ -70,7 +72,10 @@ class EdgeWatcher:
             except OSError:
                 break
             for offset in range(0, len(data) - size + 1, size):
-                timestamp_ns, kind, *_ = _EVENT.unpack_from(data, offset)
+                timestamp_ns, kind, _line, _seq, line_seq, *_ = _EVENT.unpack_from(data, offset)
+                if self._last_seq is not None and line_seq > self._last_seq + 1:
+                    self.dropped += line_seq - self._last_seq - 1
+                self._last_seq = line_seq
                 self.on_edge(1 if kind == _EVENT_RISING else 0, timestamp_ns)
 
     def close(self) -> None:

@@ -551,6 +551,29 @@ class Bridge(SkillsMixin, Node):
                 self.get_logger().warning(f"camera frame rate unchanged: {error}")
         threading.Thread(target=apply, daemon=True).start()
 
+    def _set_camera_paused(self, paused: bool) -> None:
+        """Asleep (with PAUSE_CAMERA): stop the camera outright -- sensor
+        idle, no frames, no JPEG work -- via camera_ros's "paused" parameter.
+        A camera_ros without it gets the slowest frame rate instead. Awake:
+        restart it, then put the full frame rate back (in that order, one
+        thread, so the rate lands on the running camera)."""
+        def apply() -> None:
+            error = self.set_params("camera", {"paused": paused})
+            if error and paused:
+                self.get_logger().warning(f"camera pause failed ({error}); slowest frame rate instead")
+                self._set_camera_fps(CAMERA_SLOWEST_FPS)
+            elif error:
+                self.get_logger().warning(f"camera resume failed: {error}")
+            if not paused:
+                self._set_camera_fps(config.AWAKE_CAMERA_FPS)
+        threading.Thread(target=apply, daemon=True).start()
+
+    def _camera_asleep(self) -> None:
+        if config.PAUSE_CAMERA:
+            self._set_camera_paused(True)
+        else:
+            self._set_camera_fps(self._sleep_camera_fps())
+
     def busy(self) -> str:
         """Why the robot is not idle, or '' if it is."""
         if self.manual_active:
@@ -581,7 +604,7 @@ class Bridge(SkillsMixin, Node):
         self.sleeping = True
         self.power_pub.publish(String(data="sleep"))
         self._set_governor(config.SLEEP_GOVERNOR)
-        self._set_camera_fps(self._sleep_camera_fps())
+        self._camera_asleep()
         self._camera_reasserted = time.monotonic()
         threading.Thread(target=audio_link().sleep_zero, daemon=True).start()
         video = "camera paused" if config.PAUSE_CAMERA else "video stays on"
@@ -597,7 +620,10 @@ class Bridge(SkillsMixin, Node):
         self.awake_since = time.monotonic()
         self.power_pub.publish(String(data="awake"))
         self._set_governor(self.awake_governor)
-        self._set_camera_fps(config.AWAKE_CAMERA_FPS)
+        if config.PAUSE_CAMERA:
+            self._set_camera_paused(False)      # restarts it, then sets the awake fps
+        else:
+            self._set_camera_fps(config.AWAKE_CAMERA_FPS)
         threading.Thread(target=audio_link().wake_zero, daemon=True).start()
         self.last_event = f"awake ({reason}) -- sensors back in a second or two"
         self.get_logger().info(self.last_event)
@@ -625,7 +651,7 @@ class Bridge(SkillsMixin, Node):
         # and come back at full rate; re-assert the sleep rate now and then.
         if self.sleeping and time.monotonic() - self._camera_reasserted > 30.0:
             self._camera_reasserted = time.monotonic()
-            self._set_camera_fps(self._sleep_camera_fps())
+            self._camera_asleep()
         if self.recorder.recording and self.imu_sub is None:
             self.imu_sub = self.create_subscription(Imu, "/imu/data", self._on_imu, SENSOR,
                                                     event_callbacks=NO_EVENTS)

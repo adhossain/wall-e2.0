@@ -57,7 +57,10 @@ MOMENTARY = {"forward", "backward", "left", "right"}
 HOLD_TIMEOUT = 0.20
 HEARTBEAT_S = 0.5
 
-DEFAULTS = {"pin": 12, "learning": False, "keymap_json": "", "status_hz": 2.0}
+DEFAULTS = {"pin": 12, "learning": False, "keymap_json": "", "status_hz": 2.0,
+            # "lgpio" (proven) or "kernel" (event-driven, ~0 CPU idle, but on
+            # 2026-11-08 every key decoded as 0x00B with it -- not trusted yet).
+            "edge_source": "lgpio"}
 
 
 def keymap_path():
@@ -101,13 +104,15 @@ class IrNode(Node):
         self.pub = self.create_publisher(String, "/ir/key", 10)
         self.status = StatusPublisher(self, f"IR receiver GPIO{self.p.pin}")
         self.add_on_set_parameters_callback(self._on_params)
-        # Edges from the kernel, event-driven: lgpio's alert thread polls ~870
-        # times a second even with no remote in use. lgpio stays as the fallback.
-        try:
-            self._watcher = EdgeWatcher(self.p.pin, self.decoder.edge, consumer="walle-ir")
-            self.available, self.edge_source = True, "kernel line events"
-        except OSError as exc:
-            self.get_logger().info(f"IR: kernel line events unavailable ({exc}), using lgpio")
+        # edge_source "kernel": event-driven edges straight from the kernel (lgpio's
+        # alert thread polls ~870 times a second even with no remote in use).
+        # Not the default: with it every key decoded as the same wrong code.
+        if self.p.edge_source == "kernel":
+            try:
+                self._watcher = EdgeWatcher(self.p.pin, self.decoder.edge, consumer="walle-ir")
+                self.available, self.edge_source = True, "kernel line events"
+            except OSError as exc:
+                self.get_logger().info(f"IR: kernel line events unavailable ({exc}), using lgpio")
         if not self.available:
             try:
                 handle = gpio.chip()
@@ -219,6 +224,7 @@ class IrNode(Node):
             "press_id": self.press_id,
             "keymap": {f"0x{c:03X}": a for c, a in sorted(self.keymap.items())},
             "edge_source": self.edge_source,
+            "edges_dropped": self._watcher.dropped if self._watcher else None,
             "actions": ACTIONS,
             "labels": ACTION_LABELS,
         }

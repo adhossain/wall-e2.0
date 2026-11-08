@@ -118,8 +118,9 @@ class GimbalNode(Node):
         self._fast_ns = self.tick_timer.timer_period_ns
         self._fast = True
         self._asleep = False
-        # Asleep the servos keep holding the camera -- the video feed stays
-        # on -- but the 50 Hz loop and its joint_states stop.
+        # Asleep both servos go limp (a held servo draws current for nothing
+        # while the robot charges) and the 50 Hz loop stops; on wake they are
+        # driven back to where they were.
         watch_power_mode(self, self._on_power)
         self.create_timer(1.0 / self.p.status_hz, self._publish_status)
 
@@ -127,7 +128,13 @@ class GimbalNode(Node):
         self._asleep = sleeping
         if sleeping:
             self.tick_timer.cancel()
+            for axis in self.axes.values():
+                axis.jog = 0.0
+                axis.target = axis.angle
+                self._release(axis)
         else:
+            for axis in self.axes.values():
+                self._write(axis, axis.angle)      # hold again where it was
             self._fast = False
             self._kick()
 
@@ -229,6 +236,14 @@ class GimbalNode(Node):
                                self.p.servo_max_us, self.p.servo_range_deg)
         except OSError as exc:
             self.get_logger().error(f"servo write failed: {exc}", throttle_duration_sec=5.0)
+
+    def _release(self, axis: Axis) -> None:
+        if self.pwm is None:
+            return
+        try:
+            self.pwm.release(axis.channel)
+        except OSError as exc:
+            self.get_logger().error(f"servo release failed: {exc}", throttle_duration_sec=5.0)
 
     def _on_cmd(self, msg: GimbalCommand) -> None:
         self._kick()

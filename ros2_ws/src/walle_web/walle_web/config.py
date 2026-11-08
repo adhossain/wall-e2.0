@@ -66,7 +66,7 @@ CLIFF_CLEAR_REVERSE_M = 0.05
 IDLE_TIMEOUT_S = 300        # 0 = never sleep on its own
 SLEEP_GOVERNOR = "powersave"   # 600 MHz on a Pi 4
 AWAKE_GOVERNOR = ""         # "" = whatever the system had at start-up
-PAUSE_CAMERA = True         # asleep: camera at its slowest, video not relayed
+PAUSE_CAMERA = True         # asleep: camera stopped (camera_ros "paused"), video not relayed
 SLEEP_CAMERA_FPS = 10       # only if PAUSE_CAMERA is False; 0 = leave it alone
 AWAKE_CAMERA_FPS = 30
 
