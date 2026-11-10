@@ -83,10 +83,12 @@ class Tof:
         self.fault = "no reading yet"
         self.updated_at = 0.0
         self.readings = 0
+        self.raw = None              # last (mm, range status) as sent, for diagnosis
 
     def reading(self, mm: int, status: int) -> float:
         self.updated_at = time.monotonic()
         self.readings += 1
+        self.raw = (mm, status)
         if status in VALID:
             self.recent.append(mm / 1000.0)
             del self.recent[:-3]
@@ -99,7 +101,9 @@ class Tof:
         else:
             self.recent.clear()
             self.value = math.nan
-            self.fault = "read timeout" if status == TOF_TIMEOUT else f"sensor fault (status {status})"
+            self.fault = ("read timeout" if status == TOF_TIMEOUT else
+                          f"target too close or window blocked (status 13, {mm} mm)" if status == 13
+                          else f"sensor fault (status {status})")
         return self.value
 
     def stale(self, limit: float) -> bool:
@@ -109,6 +113,8 @@ class Tof:
         healthy = not self.fault and math.isfinite(self.value)
         distance = self.value * 100.0 if math.isfinite(self.value) else None
         return {"healthy": healthy, "fault": self.fault, "distance": distance,
+                "raw_mm": self.raw[0] if self.raw else None,
+                "raw_status": self.raw[1] if self.raw else None,
                 "age": round(time.monotonic() - self.updated_at, 2) if self.updated_at else None}
 
 

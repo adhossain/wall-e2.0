@@ -189,8 +189,14 @@ How it works:
 - `walle_web/walle_mcp.py` is that MCP server (stdlib only): `get_status`,
   `get_surroundings`, `look` (turns the head, returns a photo), `drive`
   (a measured distance on a fixed steering), `explore` (the Avoid mode for
-  N seconds), `stop`, `say` (espeak-ng, English or Bangla) and `remember`
-  (notes in `~/.walle/claude/memory.md`, fed back into its instructions).
+  N seconds), `stop`, `say` (espeak-ng, English or Bangla), `remember`
+  (notes in `~/.walle/claude/memory.md`, fed back into its instructions),
+  and for the HuskyLens on the head: `who_is_there` (faces/objects with
+  learned names, bearing from the nose, head ToF distance), `husky_mode`,
+  `learn_face` (names whoever is in the middle of its picture), `track`
+  (the gimbal keeps a name, id or the middle object centred, so the head ToF
+  ranges it); plus `lights` and `go_to_sleep` (after the current answer).
+  `drive` and `explore` refuse while a person has the movement guards off.
 - `walle_web/skills.py` does the work in the bridge. `get_surroundings`
   sweeps the body along each steering arc with the lidar guard's own check,
   so Claude sees the same clear distances the guard will enforce. Drives

@@ -28,15 +28,24 @@ whatever the pack does -- so the guard stays on at any voltage and there is
 no low-battery cliff warning. Set the parameter true only if the sensor goes
 back on a rail that sags with the battery.
 
-BATTERY. Divider is 4k/1k (5:1), not the 3k/1k the HAT V3.1 schematic
-shows; plus a 2.6% correction measured against a meter at the terminals.
-The gauge reads LOADED voltage -- this pack sags ~0.4 V the moment the
-switch closes -- so "full" is 7.7 V, not 8.4.
+BATTERY. The percentage comes from battery_gauge: the measured voltage
+corrected for the current (sag under load, lift on the charger) and a Li-ion
+curve, so it is neither fooled by the charger nor by a motor start. 100 %
+only once the charger has finished.
+
+BATTERY LOG. Once a minute, asleep or awake, a line goes to
+~/.walle/battery/YYYY-MM.csv: volts, rest volts, percent, the robot's draw,
+the charger current, amp-hours since the last full charge, awake/asleep and
+events (charger on/off, full). It answers "is it draining faster?" with
+numbers, and full-to-empty amp-hours measure the pack's real capacity.
 """
 
 from __future__ import annotations
 
+import csv
+import json
 import math
+import os
 import queue
 import statistics
 import threading
@@ -50,6 +59,7 @@ from rclpy.node import Node
 from walle_interfaces.msg import CliffState
 
 from . import calibration
+from .battery_gauge import Gauge
 from .drivers import i2c
 from .drivers.adc import make_adc
 from .node_util import (ERROR, OK, SENSOR, WARN, StatusPublisher, declare, run, slow_when_asleep,
@@ -65,9 +75,11 @@ DEFAULTS = {
     "battery.divider_top": 4000.0,
     "battery.divider_bottom": 1000.0,
     "battery.calibration": 7.70 / 7.50,
-    "battery.full_v": 7.7,
-    "battery.empty_v": 6.0,
-    "battery.warn_v": 6.4,
+    "battery.cells": 2,                  # in series (2S3P = 2)
+    "battery.internal_ohm": 0.15,        # pack + BMS + wiring; sag per amp. Measured from the log
+    "battery.warn_v": 6.4,               # LOADED volts: the low-battery alarm
+    "battery.log_s": 60.0,               # battery log interval; 0 = no log
+    "battery.log_dir": "",               # default ~/.walle/battery
     "battery.poll_s": 2.0,
     # Where the pack voltage comes from: "ina219" = the INA219's bus voltage
     # (VIN- sits on BMS P+; falls back to the divider if it goes quiet), or
@@ -185,6 +197,10 @@ class PowerNode(Node):
         self.samples: deque[float] = deque(maxlen=9)
         self.voltage = 0.0
         self.percent = 0
+        self.gauge = Gauge(self.p.battery_cells, self.p.battery_internal_ohm)
+        self.log_dir = os.path.expanduser(self.p.battery_log_dir
+                                          or str(calibration.config_dir() / "battery"))
+        self._restored = False
         self.present = False
         self.low = False
         # cliff
@@ -225,6 +241,8 @@ class PowerNode(Node):
         self.sleeping = False
         watch_power_mode(self, self._on_power)
         slow_when_asleep(self, self.create_timer(1.0 / self.p.status_hz, self._publish_status), 2.0)
+        if self.p.battery_log_s > 0:
+            self.create_timer(float(self.p.battery_log_s), self._log_battery)
 
         if not self.adc.available:
             self.fault = i2c.IMPORT_ERROR or f"ADC not available at 0x{self.p.address:02X}"
@@ -354,9 +372,10 @@ class PowerNode(Node):
         median = statistics.median(self.samples)
         kept = [v for v in self.samples if abs(v - median) < 0.8] or [median]
         self.voltage = sum(kept) / len(kept)
-        span = self.p.battery_full_v - self.p.battery_empty_v
-        self.percent = int(max(0, min(100, round((self.voltage - self.p.battery_empty_v)
-                                                 / span * 100.0))))
+        if self.voltage >= BATTERY_ABSENT_V:
+            if not self._restored:
+                self._restore_gauge()
+            self.percent = self.gauge.update(self.voltage, self.battery_current(), self.charging)
         # Under a volt is not a flat 2S pack, it is no pack: a divider with
         # nothing on it, or a floating input on the bench. Treating it as
         # "low" would sound the alarm every minute and -- worse -- switch the
@@ -387,6 +406,52 @@ class PowerNode(Node):
         msg.current = float(self.battery_current())
         msg.temperature = math.nan
         self.battery_pub.publish(msg)
+
+    # -- battery log --------------------------------------------------------------
+    def _state_file(self) -> str:
+        return os.path.join(self.log_dir, "state.json")
+
+    def _restore_gauge(self) -> None:
+        """Amp-hours since full survive a restart -- unless the pack now looks
+        freshly charged (charged with the robot off), which starts them at 0."""
+        self._restored = True
+        if self.voltage / self.gauge.cells >= 4.10:
+            self.gauge.events.append("full (charged while off)")
+            return
+        try:
+            with open(self._state_file(), encoding="utf-8") as f:
+                self.gauge.ah_since_full = float(json.load(f).get("ah_since_full", 0.0))
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def _log_battery(self) -> None:
+        if not self.present:
+            return
+        g = self.gauge
+        def num(value, digits):
+            return "" if value is None or math.isnan(value) else round(value, digits)
+        row = {"time": time.strftime("%Y-%m-%d %H:%M:%S"),
+               "state": "asleep" if self.sleeping else "awake",
+               "volts": num(self.voltage, 3), "rest_volts": num(g.rest_v, 3),
+               "percent": self.percent, "load_a": num(self.load_a, 3),
+               "charger_a": num(self.charger_a, 3) if self._charger_fresh() else 0.0,
+               "net_a": num(self.battery_current(), 3), "charging": int(bool(self.charging)),
+               "ah_since_full": round(g.ah_since_full, 4),
+               "event": "; ".join(g.take_events())}
+        try:
+            os.makedirs(self.log_dir, exist_ok=True)
+            path = os.path.join(self.log_dir, time.strftime("%Y-%m") + ".csv")
+            new = not os.path.exists(path)
+            with open(path, "a", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=list(row))
+                if new:
+                    writer.writeheader()
+                writer.writerow(row)
+            with open(self._state_file() + ".tmp", "w", encoding="utf-8") as f:
+                json.dump({"ah_since_full": g.ah_since_full, "at": row["time"]}, f)
+            os.replace(self._state_file() + ".tmp", self._state_file())
+        except OSError as exc:
+            self.get_logger().warning(f"battery log: {exc}", throttle_duration_sec=600.0)
 
     def _update_bypass(self) -> None:
         if not self.p.cliff_low_battery_bypass:
@@ -497,6 +562,10 @@ class PowerNode(Node):
             "battery": {"available": self.adc.available, "present": self.present,
                         "voltage": round(self.voltage, 2) if self.present else 0.0,
                         "percent": self.percent if self.present else 0, "low": self.low,
+                        "rest_v": round(self.gauge.rest_v, 2) if self.present
+                        and not math.isnan(self.gauge.rest_v) else None,
+                        "full": self.gauge.full,
+                        "ah_since_full": round(self.gauge.ah_since_full, 3),
                         "charging": self.charging,
                         "current_a": None if math.isnan(self.battery_current())
                         else round(self.battery_current(), 2),

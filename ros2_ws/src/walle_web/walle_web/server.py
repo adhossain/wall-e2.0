@@ -28,6 +28,7 @@ logging.getLogger("werkzeug").setLevel(logging.WARNING)   # no per-request acces
 UI_DIR = Path(__file__).resolve().parent / "ui"
 app = Flask(__name__, static_folder=None)
 bridge = None          # set by main() before serving
+VIDEO_UNSENT_BYTES = 48 * 1024      # about one frame waiting in the kernel per viewer
 
 
 @app.after_request
@@ -63,6 +64,17 @@ def video_feed():
     if bridge.frame is None and not camera.get("available"):
         return Response("camera unavailable: " + (camera.get("error") or "vision node not running"),
                         status=503, mimetype="text/plain")
+    # The stream is ~8 Mbit/s; a phone on weaker Wi-Fi takes 2-4. Left alone
+    # the kernel queued ~600 KB (over a second of video) and the picture
+    # trailed further and further behind. Capping the unsent bytes makes
+    # each write wait for the link, and frames() then skips to the newest
+    # frame: fewer frames on a slow link, but always current ones.
+    sock = request.environ.get("werkzeug.socket")
+    if sock is not None:
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NOTSENT_LOWAT, VIDEO_UNSENT_BYTES)
+        except (OSError, AttributeError) as exc:
+            log.warning("video stream: could not cap the send queue: %s", exc)
     return Response(bridge.frames(), mimetype="multipart/x-mixed-replace; boundary=frame")
 
 
@@ -77,7 +89,12 @@ def snapshot():
 @app.route("/api/command", methods=["GET", "POST"])
 def api_command():
     if request.method == "GET":
-        return jsonify(bridge.execute(request.args.get("c", "")))
+        # The UI numbers its commands (seq, per page load cid) so a start or
+        # stop that overtakes another on the way is not acted on late.
+        order = None
+        if request.args.get("cid") and request.args.get("seq", "").isdigit():
+            order = (request.args["cid"][:40], int(request.args["seq"]))
+        return jsonify(bridge.execute(request.args.get("c", ""), order))
     payload = request.get_json(silent=True)
     if payload is None:
         return jsonify(bridge.execute((request.get_data(as_text=True) or "").strip()))

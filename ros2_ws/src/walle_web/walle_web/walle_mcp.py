@@ -76,13 +76,16 @@ def get_status(_args: dict) -> list[dict]:
         return _text(t)
     battery, odo = t.get("battery") or {}, t.get("odometry") or {}
     ranger = t.get("ranger") or {}
+    cliff = t.get("cliff") or {}
     return _text({
         "battery": f"{battery.get('voltage')} V, {battery.get('percent')}%"
-                   + (" LOW" if battery.get("low") else ""),
+                   + (" LOW" if battery.get("low") else "")
+                   + (" (charging)" if battery.get("charging") else ""),
         "mode": t.get("mode"),
         "asleep": (t.get("power") or {}).get("mode") == "sleep",
-        "sonar_cm": {s: (ranger.get(s) or {}).get("distance") for s in ("front", "rear")},
-        "cliff_ahead": bool((t.get("cliff") or {}).get("detected")),
+        "tof_cm": {s: (ranger.get(s) or {}).get("distance") for s in ("front", "rear")},
+        "cliff_ahead": bool(cliff.get("detected")),
+        "movement_guards_off": bool(cliff.get("guards_off")),
         "pose_since_start": {"x_m": odo.get("x"), "y_m": odo.get("y"),
                              "heading_deg": odo.get("heading_deg")},
         "last_event": t.get("last_event"),
@@ -120,6 +123,31 @@ def say(args: dict) -> list[dict]:
                                         "language": args.get("language", "en")}, timeout=60))
 
 
+def who_is_there(_args: dict) -> list[dict]:
+    return _text(_command("claudeWho"))
+
+
+def husky_mode(args: dict) -> list[dict]:
+    return _text(_command("claudeHuskyMode", {"mode": args.get("mode", "")}))
+
+
+def learn_face(args: dict) -> list[dict]:
+    return _text(_command("claudeLearn", {"name": args.get("name", "")}))
+
+
+def track(args: dict) -> list[dict]:
+    return _text(_command("claudeTrack", {"target": str(args.get("target", "off"))}))
+
+
+def lights(args: dict) -> list[dict]:
+    return _text(_command("claudeLights", {k: args.get(k, 0) for k in ("r", "g", "b")}
+                          | {"mode": args.get("mode", "")}))
+
+
+def go_to_sleep(_args: dict) -> list[dict]:
+    return _text(_command("claudeSleep"))
+
+
 def remember(args: dict) -> list[dict]:
     note = " ".join(str(args.get("note", "")).split())
     if not note:
@@ -132,8 +160,9 @@ def remember(args: dict) -> list[dict]:
 
 NUMBER = {"type": "number"}
 TOOLS = {
-    "get_status": (get_status, "Battery, current mode, sonar distances, cliff, pose and "
-                               "head angles.", {}),
+    "get_status": (get_status, "Battery (and whether it is charging), current mode, asleep, "
+                               "front/rear ToF distances, cliff, whether a person has switched "
+                               "the movement guards off, and pose since start.", {}),
     "get_surroundings": (get_surroundings,
                          "What is around the robot: nearest obstacle in 8 directions, and "
                          "how far the body can drive along each steering choice forward and "
@@ -156,11 +185,49 @@ TOOLS = {
     "say": (say, "Speak out loud through the robot's speaker. language: 'en' or 'bn' "
                  "(Bangla, written in Bengali script). Keep it to a sentence or two.",
             {"text": {"type": "string"}, "language": {"type": "string", "enum": ["en", "bn"]}}),
+    "who_is_there": (who_is_there,
+                     "What the HuskyLens AI camera on your head sees right now: each face or "
+                     "object with its learned name (or 'not learned'), where it is in the "
+                     "picture, its bearing from your nose (+ left), and its size. Also the "
+                     "head ToF distance to whatever is in the middle of the picture, and what "
+                     "you are tracking. Use it to find out who is in front of you.", {}),
+    "husky_mode": (husky_mode,
+                   "Switch what the HuskyLens looks for: face (recognise people), objects "
+                   "(20 everyday kinds: person, cat, dog, bottle, chair...), tracking (one "
+                   "learned object), colour, tag (AprilTags), line, classify. Names learned "
+                   "in one mode belong to that mode.",
+                   {"mode": {"type": "string", "enum": ["face", "tracking", "objects", "line",
+                                                        "colour", "tag", "classify"]}}),
+    "learn_face": (learn_face,
+                   "Teach the HuskyLens whoever (or whatever, outside face mode) is in the "
+                   "MIDDLE of its picture, under a name, so who_is_there and track know them "
+                   "from then on. Point the head at them first (look, or track 'middle'). "
+                   "Only when a person asks you to learn someone; already-learned faces just "
+                   "get renamed.",
+                   {"name": {"type": "string"}}),
+    "track": (track,
+              "Keep turning your head so a person or object stays in the middle of the "
+              "HuskyLens picture, which also makes the head ToF measure their distance. "
+              "target: a learned name (e.g. 'Rayan'), an id number, 'middle' (whatever is "
+              "nearest the middle now, learned or not), or 'off'. Only the head moves; you "
+              "still drive with drive.",
+              {"target": {"type": "string"}}),
+    "lights": (lights,
+               "Set the body LEDs. mode: off, solid, breathe, flowing (optional colour r, g, "
+               "b 0-255), police, rainbow.",
+               {"mode": {"type": "string", "enum": ["off", "solid", "breathe", "flowing",
+                                                    "police", "rainbow"]},
+                "r": NUMBER, "g": NUMBER, "b": NUMBER}),
+    "go_to_sleep": (go_to_sleep,
+                    "Go to sleep (low power, sensors off) once you have finished answering. "
+                    "Only when a person asks you to; any command wakes you.", {}),
     "remember": (remember, "Save a lasting note (a room, a person, where something is). "
                            "Notes come back in your instructions next time.",
                  {"note": {"type": "string"}}),
 }
-REQUIRED = {"look": [], "drive": ["distance_cm"], "say": ["text"], "remember": ["note"]}
+REQUIRED = {"look": [], "drive": ["distance_cm"], "say": ["text"], "remember": ["note"],
+            "husky_mode": ["mode"], "learn_face": ["name"], "track": ["target"],
+            "lights": ["mode"]}
 
 
 def _tool_list() -> list[dict]:

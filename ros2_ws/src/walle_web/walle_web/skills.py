@@ -21,6 +21,7 @@ import threading
 import time
 
 from nav_msgs.msg import Odometry
+from std_msgs.msg import String
 from rclpy.event_handler import SubscriptionEventCallbacks
 
 from walle_hardware.guards import path_clearance_m
@@ -43,10 +44,17 @@ SECTORS = (("front", 0), ("front-left", 45), ("left", 90), ("back-left", 135),
            ("back", 180), ("back-right", -135), ("right", -90), ("front-right", -45))
 STEER_CHOICES = (1.0, 0.6, 0.3, 0.0, -0.3, -0.6, -1.0)
 LOOKAHEAD_M = 1.5
-SENSORS_SETTLE_S = 2.5          # after waking: lidar, sonar and camera restart
+SENSORS_SETTLE_S = 2.5          # after waking: lidar, ToFs and camera restart
 MIN_PROGRESS_M = 0.01
 STALL_S = 2.0
 REFUSED_S = 0.4
+
+# HuskyLens: 320x240 picture, about 5 px per degree (~64 deg across).
+HUSKY_W, HUSKY_H = 320, 240
+HUSKY_PX_PER_DEG = 5.0
+HUSKY_MODES = ("face", "tracking", "objects", "line", "colour", "tag", "classify")
+HUSKY_CENTRE_PX = 60            # this close to the middle counts as "in the middle"
+LED_MODES = ("off", "solid", "breathe", "flowing", "police", "rainbow")
 
 
 class SkillsMixin:
@@ -70,7 +78,7 @@ class SkillsMixin:
     def surroundings(self) -> dict:
         self._settle()
         out: dict = {"note": "lidar is about 20 cm up: low things (toys, mat edges, "
-                             "cables) show only on the sonars"}
+                             "cables) show only on the front/rear ToF sensors"}
         asked = time.monotonic()
         self.scan_sub.touch()
         while self.scan_at < asked and time.monotonic() - asked < 2.0:
@@ -94,8 +102,8 @@ class SkillsMixin:
                     f"left, -1 full right")
         telemetry = self.telemetry()
         ranger = telemetry.get("ranger") or {}
-        out["sonar_cm"] = {side: (ranger.get(side) or {}).get("distance")
-                           for side in ("front", "rear")}
+        out["tof_cm"] = {side: (ranger.get(side) or {}).get("distance")
+                         for side in ("front", "rear")}
         cliff = telemetry.get("cliff") or {}
         out["cliff_ahead"] = bool(cliff.get("detected")) and bool(cliff.get("healthy"))
         return out
@@ -166,6 +174,15 @@ class SkillsMixin:
         return {"status": "ok", "seconds": round(seconds, 1)}
 
     # -- moving ----------------------------------------------------------------
+    def _guards_off(self) -> dict | None:
+        """The console's "disable all movement guards" is for a person driving
+        by hand through a tight spot. Claude never drives without them."""
+        if self.node_status("base").get("guards_off"):
+            return {"status": "error", "message": (
+                "movement guards are switched off in the console, so I won't drive on my "
+                "own. Ask the person to switch them back on.")}
+        return None
+
     def drive_distance(self, distance_cm: float, steer: float = 0.0, speed: float = 40.0) -> dict:
         """Drive a measured distance (negative = reverse) on a fixed steering."""
         limit = float(config.CLAUDE_MAX_DRIVE_CM)
@@ -174,6 +191,8 @@ class SkillsMixin:
         steer = max(-1.0, min(1.0, float(steer)))
         if abs(distance_cm) < 1.0:
             return {"status": "ok", "travelled_cm": 0, "stopped": "nothing to do"}
+        if self._guards_off():
+            return self._guards_off()
         if not self._job_lock.acquire(blocking=False):
             return {"status": "error", "message": f"busy with {self.job}"}
         try:
@@ -249,6 +268,8 @@ class SkillsMixin:
     def explore(self, seconds: float = 20.0) -> dict:
         """Wander with the robot's own obstacle avoidance for a while."""
         seconds = max(3.0, min(float(config.CLAUDE_MAX_EXPLORE_S), float(seconds)))
+        if self._guards_off():
+            return self._guards_off()
         if not self._job_lock.acquire(blocking=False):
             return {"status": "error", "message": f"busy with {self.job}"}
         try:
@@ -270,6 +291,169 @@ class SkillsMixin:
         return {"status": "ok", "travelled_cm": round(moved * 100), "heading_change_deg": round(turned),
                 "stopped": "cancelled by a person" if cancelled else f"{seconds:.0f} s up",
                 "last_avoidance_note": detail}
+
+    # -- HuskyLens (AI camera on the head, with the head ToF under its lens) ------
+    def _head_angles(self) -> tuple[float, float]:
+        """Where the head points, degrees from straight ahead (pan + left, tilt + up)."""
+        gimbal = self.node_status("gimbal")
+        homes, channels = gimbal.get("servo_home", {}), gimbal.get("channels", {})
+        servos = gimbal.get("servos", {})
+        out = []
+        for axis in ("pan", "tilt"):
+            home = float(homes.get(str(channels.get(axis)), 90.0))
+            out.append(float(servos.get(axis, home)) - home)
+        return out[0], out[1]
+
+    def _husky_now(self, wait_s: float = 2.0) -> dict:
+        self._settle()
+        deadline = time.monotonic() + wait_s
+        view = self.husky_view()
+        while not view.get("available") and time.monotonic() < deadline:
+            time.sleep(0.1)
+            view = self.husky_view()
+        return view
+
+    @staticmethod
+    def _husky_label(obj: dict) -> str:
+        if obj.get("name"):
+            return obj["name"]
+        return f"learned #{obj['id']} (no name)" if obj.get("id") else "not learned"
+
+    def who_is_there(self) -> dict:
+        """What the HuskyLens sees now, with learned names and directions."""
+        view = self._husky_now()
+        if not view.get("available"):
+            return {"status": "error", "message": f"HuskyLens: {view.get('error') or 'no results'}"}
+        head_pan, head_tilt = self._head_angles()
+        seen = []
+        for obj in view.get("objects") or []:
+            if obj.get("kind") != "block":
+                seen.append({"kind": "line arrow", "from": [obj.get("x"), obj.get("y")],
+                             "to": [obj.get("w"), obj.get("h")]})
+                continue
+            dx, dy = HUSKY_W / 2 - obj["x"], HUSKY_H / 2 - obj["y"]
+            seen.append({
+                "who": self._husky_label(obj), "id": obj.get("id"),
+                "in_picture": ("middle" if abs(dx) <= HUSKY_CENTRE_PX else
+                               "left" if dx > 0 else "right"),
+                "bearing_deg": round(head_pan + dx / HUSKY_PX_PER_DEG),
+                "elevation_deg": round(head_tilt + dy / HUSKY_PX_PER_DEG),
+                "size_pct_of_picture": round(100.0 * obj["w"] * obj["h"] / (HUSKY_W * HUSKY_H), 1),
+            })
+        track = view.get("track") or {}
+        return {
+            "status": "ok", "mode": view.get("mode"), "mode_ready": bool(view.get("applied")),
+            "seen": seen, "known_names": view.get("names") or {},
+            "learned_count": view.get("learned", 0),
+            "head_pan_tilt_deg": [round(head_pan), round(head_tilt)],
+            "head_distance_cm": view.get("head_cm"),
+            "tracking": {"target": track.get("target"), "name": track.get("name") or "",
+                         "state": track.get("state", "off")},
+            "note": ("bearing is from the robot's nose, + left. head_distance_cm is the head "
+                     "ToF: the distance to whatever is in the MIDDLE of the picture -- track "
+                     "someone first to measure how far away they are."),
+        }
+
+    def husky_mode(self, mode: str) -> dict:
+        mode = str(mode).lower().strip()
+        if mode not in HUSKY_MODES:
+            return {"status": "error", "message": f"mode must be one of {', '.join(HUSKY_MODES)}"}
+        self.husky_pub.publish(String(data=f"mode {mode}"))
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            view = self.husky_view()
+            if view.get("mode") == mode and view.get("applied"):
+                return {"status": "ok", "mode": mode, "known_names": view.get("names") or {}}
+            time.sleep(0.2)
+        return {"status": "ok", "mode": mode, "note": "sent, but the HuskyLens has not confirmed yet"}
+
+    def learn(self, name: str) -> dict:
+        """Teach the HuskyLens whatever is in the middle of its picture, by name."""
+        name = " ".join(str(name).split())[:20]
+        if not name:
+            return {"status": "error", "message": "give a name"}
+        view = self._husky_now()
+        if not view.get("available"):
+            return {"status": "error", "message": f"HuskyLens: {view.get('error') or 'no results'}"}
+        blocks = [o for o in view.get("objects") or [] if o.get("kind") == "block"]
+        centred = [o for o in blocks if abs(o["x"] - HUSKY_W / 2) <= HUSKY_CENTRE_PX
+                   and abs(o["y"] - HUSKY_H / 2) <= HUSKY_CENTRE_PX]
+        if not centred:
+            return {"status": "error", "message": (
+                f"nothing in the middle of the HuskyLens picture ({len(blocks)} seen elsewhere). "
+                f"Point the head at them (look or track) and try again. Mode is {view.get('mode')}.")}
+        target = min(centred, key=lambda o: math.hypot(o["x"] - HUSKY_W / 2, o["y"] - HUSKY_H / 2))
+        if target.get("id"):
+            old = target.get("name") or ""
+            self.husky_pub.publish(String(data=f"name {target['id']} {name}"))
+            return {"status": "ok", "id": target["id"],
+                    "message": (f"already learned as #{target['id']}"
+                                + (f" ({old})" if old else "") + f"; now named {name}")}
+        used = {int(k) for k in (view.get("names") or {}) if str(k).isdigit()}
+        ident = max([int(view.get("learned") or 0), *used, 0]) + 1
+        self.husky_pub.publish(String(data=f"learn {ident} {name}"))
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            time.sleep(0.3)
+            if any(o.get("id") == ident for o in self.husky_view().get("objects") or []):
+                return {"status": "ok", "id": ident, "message": f"learned {name} as #{ident}"}
+        return {"status": "ok", "id": ident,
+                "message": f"asked to learn {name} as #{ident}; not seen back yet -- check with who_is_there"}
+
+    def track(self, target: str) -> dict:
+        """Keep a HuskyLens target centred with the head: a name, an id, 'middle', or 'off'."""
+        target = str(target).strip()
+        if target.lower() in ("off", "stop", "none", ""):
+            self.husky_track_pub.publish(String(data="off"))
+            return {"status": "ok", "tracking": "off"}
+        view = self._husky_now()
+        names = view.get("names") or {}
+        if target.lower() in ("middle", "centre", "center", "nearest"):
+            blocks = [o for o in view.get("objects") or [] if o.get("kind") == "block"]
+            if not blocks:
+                return {"status": "error", "message": "the HuskyLens sees nothing to track"}
+            pick = min(blocks, key=lambda o: math.hypot(o["x"] - HUSKY_W / 2, o["y"] - HUSKY_H / 2))
+            command = f"id {pick['id']}" if pick.get("id") else f"near {pick['x']} {pick['y']}"
+            label = self._husky_label(pick)
+        elif target.isdigit():
+            command, label = f"id {int(target)}", names.get(target, f"#{target}")
+        else:
+            ident = next((k for k, v in names.items() if v.lower() == target.lower()), None)
+            if ident is None:
+                return {"status": "error", "message": (
+                    f"no one called {target!r} is learned in {view.get('mode')} mode; "
+                    f"known: {names or 'nobody'}")}
+            command, label = f"id {ident}", names[ident]
+        self.husky_track_pub.publish(String(data=command))
+        time.sleep(2.0)                     # give the head a moment to centre
+        status = self.node_status("husky_track")
+        return {"status": "ok", "tracking": label, "state": status.get("state"),
+                "head_distance_cm": status.get("head_cm"),
+                "note": "state 'centred' means head_distance_cm is their distance; "
+                        "'lost' means not in view (the head holds still)"}
+
+    def lights(self, mode: str, r: float = 0, g: float = 0, b: float = 0) -> dict:
+        mode = str(mode).lower().strip()
+        if mode not in LED_MODES:
+            return {"status": "error", "message": f"mode must be one of {', '.join(LED_MODES)}"}
+        rgb = [max(0, min(255, int(v or 0))) for v in (r, g, b)]
+        if mode in ("solid", "breathe", "flowing") and any(rgb):
+            self.leds(f"{mode} {rgb[0]} {rgb[1]} {rgb[2]}")
+        else:
+            self.leds(mode)
+        return {"status": "ok", "lights": mode}
+
+    def sleep_after_turn(self) -> dict:
+        """Claude asks to sleep: do it once its current turn has finished
+        (sleeping now would stop Claude mid-answer)."""
+        def later() -> None:
+            deadline = time.monotonic() + 90.0
+            time.sleep(1.0)
+            while self.claude.busy and time.monotonic() < deadline:
+                time.sleep(0.5)
+            self.sleep("Claude")
+        threading.Thread(target=later, daemon=True).start()
+        return {"status": "ok", "message": "going to sleep when this answer is finished"}
 
     def halt(self) -> dict:
         """Claude's own stop: motion and modes, not the conversation."""

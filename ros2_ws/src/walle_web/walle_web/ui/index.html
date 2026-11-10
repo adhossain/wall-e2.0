@@ -781,9 +781,14 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
 
   function say(text){ log.textContent = text; }
 
+  // Every command carries a number: the robot drops a start, repeat or stop
+  // that arrives after a newer one (separate requests can overtake).
+  const PAGE_ID = Math.random().toString(36).slice(2, 10);
+  let commandSeq = 0;
   async function send(command){
     try{
-      const response = await fetch("/api/command?c=" + encodeURIComponent(command));
+      const response = await fetch("/api/command?c=" + encodeURIComponent(command) +
+                                   "&cid=" + PAGE_ID + "&seq=" + (++commandSeq));
       const result = await response.json();
       if(result.status === "error"){ say(result.message || "command rejected"); }
       else if(result.devices){ say("I2C: " + result.devices.join("  ")); }
@@ -805,17 +810,34 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
     return setInterval(() => send(command), HOLD_REPEAT_MS);
   }
 
+  // Camera arrows: the press itself sends ONE fixed step ("nudge left"), at
+  // once; only a press still held after TAP_MS goes on into the smooth jog.
+  // A tap sent as start + stop moved a random amount, because on busy Wi-Fi
+  // the two requests arrive anywhere from 0 to 500 ms apart.
+  const NUDGE = {lookleft: "nudge left", lookright: "nudge right", up: "nudge up", down: "nudge down"};
+  const TAP_MS = 250;
   document.querySelectorAll("[data-hold]").forEach((button) => {
-    let timer = null;
+    let timer = null, waiting = null;
+    const nudge = NUDGE[button.dataset.hold];
     const press = (event) => {
       event.preventDefault();
       button.classList.add("held");
-      clearInterval(timer);
-      timer = repeatWhileHeld(button.dataset.hold);
+      clearInterval(timer); clearTimeout(waiting);
+      timer = waiting = null;
+      if(nudge){
+        send(nudge);
+        waiting = setTimeout(() => { waiting = null; timer = repeatWhileHeld(button.dataset.hold); }, TAP_MS);
+      } else {
+        timer = repeatWhileHeld(button.dataset.hold);
+      }
     };
     const release = () => {
       if(!button.classList.contains("held")) return;
       button.classList.remove("held");
+      if(waiting){                      // let go before the jog started: a tap, already sent
+        clearTimeout(waiting); waiting = null;
+        return;
+      }
       clearInterval(timer);
       timer = null;
       send(button.dataset.release);
@@ -1208,6 +1230,22 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
           what.appendChild(why);
         }
         row.append(mark, what);
+        if(item.name === "Audio"){
+          // The USB link to the Pi Zero can die (a flat battery did it); this
+          // power-cycles the USB-A ports to bring it back without a reboot.
+          const reset = document.createElement("button");
+          reset.textContent = "Reset USB link";
+          reset.title = "Power-cycle the USB ports (the lidar blinks too)";
+          reset.style.marginLeft = "8px";
+          reset.addEventListener("click", async () => {
+            reset.disabled = true;
+            const result = await send("audioLinkReset");
+            if(!result || result.status !== "ok"){ reset.disabled = false; return; }
+            say("Restarting the USB link to the audio board… checking again in 15 s.");
+            setTimeout(() => $("healthBtn").click(), 15000);     // rebuilds this list
+          });
+          row.appendChild(reset);
+        }
         box.appendChild(row);
       });
       say(`${health.passed} of ${health.total} checked` +
@@ -1644,8 +1682,11 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
         : (steerText ? steerText.trim() : "idle");
       if(motorState.refused){ $("ovDrive").textContent += `  · ${motorState.refused}`; }
       const ranger = data.ranger || {};
+      // "no echo" is a working sensor looking at open space (nothing within
+      // its ~4 m), not a fault -- the Health panel treats it the same way.
       if(!ranger.healthy && ranger.fault){
-        setCell("cDist", "fault", "warn");
+        if(ranger.fault.startsWith("no echo")) setCell("cDist", "clear", "", null);
+        else setCell("cDist", "fault", "", "warn");
       }
       $("behaviourDetail").textContent =
         (data.behaviour && data.behaviour.detail) || "idle";

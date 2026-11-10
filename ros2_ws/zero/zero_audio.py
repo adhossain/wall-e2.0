@@ -110,10 +110,13 @@ class Speaker:
     def write(self, data: bytes) -> None:
         with self.lock:
             if not self.active:
-                # 200 ms buffer: enough to ride out network jitter, small
-                # enough that speech is not noticeably late.
+                # 1 s buffer. 200 ms was too thin: any hiccup in delivery
+                # emptied it, and this codec takes ~1.2 s to restart after an
+                # underrun, so long speech broke up every 2-3 s (measured
+                # 2026-11-11). With 1 s the same sentence played unbroken.
+                # Costs ~0.8 s more delay on the console's talk-through.
                 self.proc = subprocess.Popen(
-                    ["aplay", "-q", "-D", device(), *FORMAT, "--buffer-time=200000", "-"],
+                    ["aplay", "-q", "-D", device(), *FORMAT, "--buffer-time=1000000", "-"],
                     stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
                 self.proc.stdin.write(data)
@@ -341,6 +344,12 @@ def main() -> None:
         log.info("mixer preset %s: %s", os.path.basename(PRESET),
                  "ok" if restored.returncode in (0, 99) else restored.stderr.strip()[:200])
     log.info("speaker volume %d%%", set_volume(load_volume(), save=False))
+    # Voice commands: the preset's mic amp (+24 dB) left speech only ~7 dB
+    # above the hiss and Vosk heard nothing; +36 dB with the ADC's high-pass
+    # filter (cuts rumble) made "what can you see" come through (2026-11-11).
+    for control, value in (("Mic 2 Volume", "7"), ("ADC HPF Switch", "on")):
+        subprocess.run(["amixer", "-q", "-c", CARD, "cset", f"name={control}", value],
+                       capture_output=True)
     AWAKE_GOVERNOR = read_governor() if read_governor() != "powersave" else "ondemand"
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     server.daemon_threads = True

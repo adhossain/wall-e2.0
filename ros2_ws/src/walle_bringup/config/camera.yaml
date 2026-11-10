@@ -11,6 +11,7 @@ camera:
     # right way up (it was 180 while it sat upside down).
     orientation: 0
     # JPEG quality of /camera/image_raw/compressed, which the web console
-    # streams directly. 95 made ~110 KB frames; 70 (what the old firmware
-    # used) is ~35 KB and looks the same at 640x480.
-    jpeg_quality: 70
+    # streams directly. 95 made ~110 KB frames; 70 ~41 KB. 40 (2026-11-11)
+    # is ~27 KB and still looks fine at 640x480 -- the phone's Wi-Fi carries
+    # only 1-3 Mbit/s, so smaller frames mean more of them.
+    jpeg_quality: 40

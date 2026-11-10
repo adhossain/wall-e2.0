@@ -169,6 +169,7 @@ class Bridge(SkillsMixin, Node):
         self.last_event = ""
         self._low_warned_at = 0.0
         self._lock = threading.RLock()
+        self._command_seq: dict[str, int] = {}     # page id -> newest held-control number done
 
         self.statuses: dict[str, tuple[dict, float]] = {}
         self.scan: LaserScan | None = None
@@ -686,7 +687,29 @@ class Bridge(SkillsMixin, Node):
     # ======================================================================
     # Command dispatch
     # ======================================================================
-    def execute(self, command) -> dict:
+    # Held controls: the browser sends start, repeats and stop as separate
+    # requests, which can arrive out of order. One older than the newest
+    # already done for that page is dropped -- otherwise a late "lookleft"
+    # after "LRstop" ran the head to its end, and a late repeat of "forward"
+    # restarted the wheels after the button was let go.
+    ORDERED = {"forward", "backward", "DS", "left", "right", "TS", "steer",
+               "lookleft", "lookright", "LRstop", "up", "down", "UDstop"}
+
+    def _stale(self, head: str, order) -> bool:
+        if order is None or head not in self.ORDERED:
+            return False
+        cid, seq = order
+        with self._lock:
+            seen = self._command_seq
+            if seq <= seen.get(cid, -1):
+                return True
+            seen.pop(cid, None)
+            seen[cid] = seq                     # newest last, so the oldest page goes first
+            while len(seen) > 32:
+                seen.pop(next(iter(seen)))
+        return False
+
+    def execute(self, command, order=None) -> dict:
         if isinstance(command, dict):
             return self._execute_structured(command)
         if not isinstance(command, str):
@@ -696,6 +719,8 @@ class Bridge(SkillsMixin, Node):
             return {"status": "error", "message": "empty command"}
         self.last_command_at = time.monotonic()
         head = command.split()[0]
+        if self._stale(head, order):
+            return {"status": "ok", "stale": True}
         if head not in ("sleep", "get_info"):
             self.wake(f"command {head}")
         argument = command[len(head):].strip()
@@ -768,6 +793,19 @@ class Bridge(SkillsMixin, Node):
                 return self.halt()
             if title == "claudeSay":
                 return self.speak(data.get("text", ""), str(data.get("language", "en")))
+            if title == "claudeWho":
+                return self.who_is_there()
+            if title == "claudeHuskyMode":
+                return self.husky_mode(data.get("mode", ""))
+            if title == "claudeLearn":
+                return self.learn(data.get("name", ""))
+            if title == "claudeTrack":
+                return self.track(str(data.get("target", "off")))
+            if title == "claudeLights":
+                return self.lights(data.get("mode", ""), data.get("r", 0), data.get("g", 0),
+                                   data.get("b", 0))
+            if title == "claudeSleep":
+                return self.sleep_after_turn()
         except (TypeError, ValueError) as exc:
             return {"status": "error", "message": f"bad arguments: {exc}"}
         return {"status": "error", "message": f"unknown payload: {title}"}
@@ -899,7 +937,12 @@ class Bridge(SkillsMixin, Node):
             item("ADC (ADS1115 on ESP32)", devices.get("ads"),
                  "found" if devices.get("ads") else esp_missing),
             item("Battery voltage", battery.get("present"),
-                 f"{battery.get('voltage')} V ({battery.get('percent')}%)" if battery.get("present")
+                 (f"{battery.get('voltage')} V ({battery.get('percent')}%"
+                  + (f", {battery['rest_v']} V at rest" if battery.get("rest_v") else "")
+                  + (", full" if battery.get("full") else "")
+                  + (f", {battery['ah_since_full']:.2f} Ah used since full"
+                     if battery.get("ah_since_full") else "") + ")")
+                 if battery.get("present")
                  else "no reading" if battery else "power node not running"),
             item("Load current (ACS712)", battery.get("load_a") is not None
                  or (battery.get("current_line") == "battery" and battery.get("current_a") is not None),
@@ -1124,6 +1167,62 @@ def _jog(axis: str, direction: int):
         b.gimbal(GimbalCommand.JOG, pan=direction if axis == "pan" else NAN,
                  tilt=direction if axis == "tilt" else NAN)
     return handler
+
+
+def _audio_link_reset(b: Bridge):
+    """Starts _audio_link_cycle in the background: it takes up to ~25 s, and
+    command handlers run under the dispatch lock (driving would freeze)."""
+    threading.Thread(target=_audio_link_cycle, args=(b,), daemon=True,
+                     name="audio-link-reset").start()
+    return {"status": "ok", "message": "Restarting the USB link to the audio board..."}
+
+
+def _audio_link_cycle(b: Bridge):
+    """Power-cycle the Pi 4's USB-A ports to bring back a dead USB link to
+    the Pi Zero (audio). The VL805's four ports share one power switch, and
+    sudoers allows only "uhubctl -l 1-1 -a off|on", so all of them blink
+    (the lidar reconnects too). The Zero has its own supply and keeps
+    running; only its link restarts. Seen 2026-11-11 when a flat battery's
+    undervoltage made the hub give up on the Zero's port."""
+    from .audio import link as audio_link
+    for action in ("off", "on"):
+        try:
+            done = subprocess.run(["sudo", "-n", "/usr/sbin/uhubctl", "-l", "1-1", "-a", action],
+                                  capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            b.get_logger().warning(f"audio link reset: uhubctl {action} failed: {exc}")
+            return
+        if done.returncode != 0:
+            b.get_logger().warning(f"audio link reset: uhubctl {action}: "
+                                   f"{(done.stderr or done.stdout).strip()[:200]}")
+            return
+        if action == "off":
+            time.sleep(2.0)
+    deadline = time.monotonic() + 20.0          # the Zero's gadget re-enumerates in a few seconds
+    health = {}
+    while time.monotonic() < deadline:
+        health = audio_link().health()
+        if health.get("available"):
+            b.get_logger().info("audio link reset: zero back")
+            return
+        time.sleep(1.0)
+    b.get_logger().warning(f"audio link reset: USB ports restarted but the Zero is still "
+                           f"unreachable ({health.get('reason', 'no answer')})")
+
+
+_NUDGE = {"left": ("pan", -1), "right": ("pan", +1), "up": ("tilt", -1), "down": ("tilt", +1)}
+
+
+def _nudge(b: Bridge, argument: str):
+    """nudge <left|right|up|down>: one fixed step of the camera, the same
+    way the matching jog (lookleft, up...) turns it."""
+    if argument not in _NUDGE:
+        return {"status": "error", "message": "nudge takes left, right, up or down"}
+    axis, sign = _NUDGE[argument]
+    direction = b.node_status("gimbal").get("directions", {}).get(axis, -1)
+    delta = sign * direction * float(config.GIMBAL_STEP_DEG)
+    b.gimbal(GimbalCommand.RELATIVE, pan=delta if axis == "pan" else NAN,
+             tilt=delta if axis == "tilt" else NAN)
 
 
 def _behaviour(mode: str):
@@ -1408,6 +1507,7 @@ EXACT = {
     "down": _jog("tilt", +1),
     "UDstop": _jog("tilt", 0),
     "home": lambda b: b.gimbal(GimbalCommand.HOME),
+    "audioLinkReset": _audio_link_reset,
     # switch ports: nothing is wired to them on this car
     **{f"Switch_{n}_{s}": _no_switches for n in (1, 2, 3) for s in ("on", "off")},
     # behaviours (original names kept, clearer aliases added)
@@ -1473,6 +1573,7 @@ EXACT = {
 }
 
 PREFIX = {
+    "nudge": _nudge,
     "wsB": _set_speed,
     "speed": _set_speed,
     "steer": _steer,

@@ -263,11 +263,20 @@ class AudioLink:
     def _speaker_loop(self) -> None:
         conn: http.client.HTTPConnection | None = None
         host, port = _host_port()
+        stats = {"n": 0, "post_max": 0.0, "wait_max": 0.0, "post_sum": 0.0}
         while True:
+            waited = time.monotonic()
             try:
                 data = self._speaker_q.get(timeout=3.0)
             except queue.Empty:
+                if stats["n"]:
+                    log.info("speaker: %d chunks, posts %.2f s total (max %.2f s), longest wait for a chunk %.2f s",
+                             stats["n"], stats["post_sum"], stats["post_max"], stats["wait_max"])
                 break
+            got = time.monotonic()
+            if stats["n"]:
+                stats["wait_max"] = max(stats["wait_max"], got - waited)
+            stats["n"] += 1
             for attempt in range(2):
                 try:
                     if conn is None:
@@ -276,6 +285,9 @@ class AudioLink:
                                  headers={"Content-Type": "application/octet-stream"})
                     resp = conn.getresponse()
                     resp.read()
+                    took = time.monotonic() - got
+                    stats["post_sum"] += took
+                    stats["post_max"] = max(stats["post_max"], took)
                     break
                 except (OSError, http.client.HTTPException):
                     if conn:
@@ -322,7 +334,10 @@ class AudioLink:
         target = config.AUDIO_BROWSER_RATE
         positions = np.arange(0, len(samples), rate / target)
         pcm = np.interp(positions, np.arange(len(samples)), samples).astype("<i2").tobytes()
+        made = time.monotonic()
         self.wake_zero()
+        log.info("speak: %.1f s of speech, wake_zero took %.2f s", len(pcm) / 2 / target,
+                 time.monotonic() - made)
         step = int(target * self.SPEECH_CHUNK_S) * 2
         started = time.monotonic()
         for i, offset in enumerate(range(0, len(pcm), step)):

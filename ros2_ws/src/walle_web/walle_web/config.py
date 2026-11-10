@@ -59,6 +59,10 @@ MAP_TILT_LIMIT_DEG = 2.0
 # -- Driving from the console ----------------------------------------------------
 DEFAULT_SPEED = 55
 COMMAND_WATCHDOG_SECONDS = 1.5
+# A quick tap on a camera arrow moves the head this far in one command
+# ("nudge left"). A tap sent as start + stop moved a random amount: on
+# busy Wi-Fi the two arrive 0-500 ms apart. Holding still jogs smoothly.
+GIMBAL_STEP_DEG = 8.0
 IR_STEER_FRACTION = 0.6
 CLIFF_CLEAR_REVERSE_M = 0.05
 

@@ -20,8 +20,10 @@ English only: Vosk has no Bangla model -- use the console's Mic button.
 
 from __future__ import annotations
 
+import collections
 import json
 import logging
+import wave
 import math
 import sys
 import threading
@@ -45,6 +47,15 @@ SPEECH_DB = 8.0
 QUIET_DB = 4.0
 END_SILENCE_S = 1.2
 NO_SPEECH_S = 4.0
+# The robot's own beep (and its echo) reaches the mic at ~-20 dB, far above
+# the speech threshold: counted as speech, the 1.2 s of quiet after it ended
+# the command before anyone had said a word. That much is skipped.
+BEEP_SKIP_S = 0.5
+# Each attempt (the 3 s before the wake phrase, then the command window) is
+# kept as a WAV in ~/.walle/voice/, newest KEEP_RECORDINGS, to check what the
+# mic really heard against what was understood.
+PRE_ROLL_S = 3.0
+KEEP_RECORDINGS = 20
 WAKE_GRAMMAR = ["hey wall e", "hey wally", "wall e", "wally", "[unk]"]
 WAKE_WORDS = ("wall e", "wally")
 
@@ -79,6 +90,9 @@ class WakeListener(threading.Thread):
         self._spoke = False
         self._quiet_since = 0.0
         self._command_started = 0.0
+        self._recent: collections.deque = collections.deque()   # pre-roll before the wake phrase
+        self._recent_bytes = 0
+        self._recording: list[bytes] = []
 
     def status(self) -> dict:
         return {"enabled": bool(config.VOICE_WAKE), "state": self.state,
@@ -123,6 +137,9 @@ class WakeListener(threading.Thread):
     def _feed(self, chunk: bytes) -> None:
         b = self.bridge
         if time.monotonic() < b.speaking_until or b.claude.busy:
+            if self.state == "command":
+                log.info("command dropped: %s", "WALL-E is speaking" if time.monotonic() < b.speaking_until
+                         else "Claude is still busy")
             if self.state != "deaf":
                 self.state = "deaf"
             return
@@ -131,6 +148,10 @@ class WakeListener(threading.Thread):
         if self.state == "command":
             self._feed_command(chunk)
             return
+        self._recent.append(chunk)
+        self._recent_bytes += len(chunk)
+        while self._recent_bytes > PRE_ROLL_S * 2 * RATE:
+            self._recent_bytes -= len(self._recent.popleft())
         level = _level_db(chunk)
         if level < self._floor_db + QUIET_DB:      # quiet: track the background
             self._floor_db += 0.05 * (level - self._floor_db)
@@ -150,26 +171,66 @@ class WakeListener(threading.Thread):
         self._command_until = now + config.VOICE_COMMAND_S
         self._spoke = False
         self._parts: list[str] = []
+        self._chunks = self._audio_bytes = 0     # diagnostics for the log line below
+        self._recording = list(self._recent)
+        self._peak_db = -120.0
         self.state = "command"
+
+    def _save_recording(self, text: str) -> None:
+        folder = config.CONFIG_DIR / "voice"
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            words = "".join(c if c.isalnum() else "-" for c in text)[:40].strip("-") or "nothing"
+            path = folder / f"{time.strftime('%Y%m%d-%H%M%S')}-{words}.wav"
+            with wave.open(str(path), "wb") as out:
+                out.setnchannels(1)
+                out.setsampwidth(2)
+                out.setframerate(RATE)
+                out.writeframes(b"".join(self._recording))
+            for old in sorted(folder.glob("*.wav"))[:-KEEP_RECORDINGS]:
+                old.unlink()
+        except OSError as exc:
+            log.warning("could not keep the voice recording: %s", exc)
+        self._recording = []
 
     def _feed_command(self, chunk: bytes) -> None:
         # Vosk may call a short pause the end of a phrase: keep its pieces
         # and stop only when the speaker has really finished.
+        # All timing here is in AUDIO seconds received, not the clock: the
+        # Zero's stream arrives in bursts (0.6 s of sound in 1.9 s once), and
+        # clock time ran the window out on sound that hadn't arrived yet.
+        self._chunks += 1
+        self._audio_bytes += len(chunk)
+        self._recording.append(chunk)
+        heard_s = self._audio_bytes / (2 * RATE)
+        if heard_s <= BEEP_SKIP_S:
+            self._quiet_since = heard_s
+            return                                  # the beep: not speech, not fed to Vosk
         if self._command.AcceptWaveform(chunk):
             self._parts.append(json.loads(self._command.Result()).get("text", ""))
-        now = time.monotonic()
         level = _level_db(chunk)
+        self._peak_db = max(self._peak_db, level)
         if level > self._floor_db + SPEECH_DB:
             self._spoke = True
         if level > self._floor_db + QUIET_DB:
-            self._quiet_since = now
-        finished = (now >= self._command_until
-                    or (self._spoke and now - self._quiet_since >= END_SILENCE_S)
-                    or (not self._spoke and now - self._command_started >= NO_SPEECH_S))
+            self._quiet_since = heard_s
+        now = time.monotonic()
+        finished = (heard_s >= config.VOICE_COMMAND_S
+                    or now >= self._command_until + 3.0     # stream stalled altogether
+                    or (self._spoke and heard_s - self._quiet_since >= END_SILENCE_S)
+                    or (not self._spoke and heard_s >= NO_SPEECH_S + BEEP_SKIP_S))
         if not finished:
             return
         self._parts.append(json.loads(self._command.FinalResult()).get("text", ""))
         text = " ".join(part for part in self._parts if part).strip()
+        # One line per command, so "it heard nothing" can be told apart:
+        # no audio arriving, too quiet for the speech threshold, or heard
+        # but not understood.
+        log.info("command window: %.1f s, %d chunks = %.1f s of audio, background %.0f dB, "
+                 "peak %.0f dB (speech needs %.0f), spoke=%s, text=%r",
+                 now - self._command_started, self._chunks, self._audio_bytes / (2 * RATE),
+                 self._floor_db, self._peak_db, self._floor_db + SPEECH_DB, self._spoke, text)
+        self._save_recording(text)
         self._reset_wake()
         if not text:
             self.heard = "(nothing)"

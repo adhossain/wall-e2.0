@@ -148,8 +148,9 @@ power:
       divider_top: 30000.0         # "Voltage Sensor" module: 30k/7.5k (x5) on the raw pack
       divider_bottom: 7500.0
       calibration: 1.0             # REDO: compare with a meter at the terminals
-      full_v: 7.7                  # LOADED full: this pack sags 0.4 V on switch-on
-      empty_v: 6.0
+      cells: 2                     # 2S3P: two in series
+      internal_ohm: 0.15           # sag per amp (pack + BMS + wiring); refine from the battery log
+      log_s: 60.0                  # ~/.walle/battery/YYYY-MM.csv, one line a minute
       warn_v: 6.4
       poll_s: 2.0
     cliff:

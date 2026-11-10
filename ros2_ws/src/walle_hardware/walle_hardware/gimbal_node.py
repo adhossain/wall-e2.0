@@ -47,12 +47,20 @@ DEFAULTS = {
     "pan.min_deg": 0.0,
     "pan.max_deg": 180.0,
     "pan.home_deg": 90.0,
+    # Go limp after standing still this long (0 = always hold). A held servo
+    # that hums at rest is fighting its own deadband; pan carries no load,
+    # so letting go loses nothing. The next move drives it again.
+    "pan.idle_release_s": 2.0,
     "tilt.channel": 4,
     "tilt.direction": -1,
     "tilt.min_deg": 40.0,
     "tilt.max_deg": 160.0,
     "tilt.home_deg": 90.0,
+    "tilt.idle_release_s": 2.0,    # same; if the camera droops when it lets go, set 0
     "jog_speed": 70.0,          # deg/s
+    # A jog not refreshed within this long stops by itself. The web UI resends
+    # a held button every 0.5 s, so a lost "stop" can't run the head to its end.
+    "jog_timeout_s": 1.2,
     "move_speed": 120.0,
     "rate_hz": 50.0,
     "status_hz": 2.0,
@@ -63,7 +71,7 @@ AXES = ("pan", "tilt")
 
 class Axis:
     def __init__(self, name: str, channel: int, direction: int, low: float, high: float,
-                 home: float) -> None:
+                 home: float, idle_release_s: float = 0.0) -> None:
         self.name = name
         self.channel = channel
         self.direction = direction
@@ -73,6 +81,10 @@ class Axis:
         self.target = self.home
         self.speed = 0.0
         self.jog = 0.0
+        self.jog_at = 0.0          # when the running jog was last refreshed
+        self.idle_release_s = float(idle_release_s)
+        self.still_since = time.monotonic()   # last time it was driven to a new angle
+        self.released = False
 
     def clamp(self, angle: float) -> float:
         return max(self.low, min(self.high, float(angle)))
@@ -89,7 +101,7 @@ class GimbalNode(Node):
             home = float(saved.get(str(channel), getattr(self.p, f"{name}_home_deg")))
             low, high = self._saved_limits(name)
             self.axes[name] = Axis(name, channel, getattr(self.p, f"{name}_direction"),
-                                   low, high, home)
+                                   low, high, home, getattr(self.p, f"{name}_idle_release_s"))
         self.unlocked = False
 
         i2c.configure(self.p.i2c_bus)
@@ -231,6 +243,8 @@ class GimbalNode(Node):
     def _write(self, axis: Axis, angle: float) -> None:
         if self.pwm is None:
             return
+        axis.still_since = time.monotonic()
+        axis.released = False
         try:
             self.pwm.set_angle(axis.channel, angle, self.p.servo_min_us,
                                self.p.servo_max_us, self.p.servo_range_deg)
@@ -259,6 +273,7 @@ class GimbalNode(Node):
                     axis.target = axis.angle
                 else:
                     axis.jog = (1 if direction > 0 else -1) * axis.direction * speed
+                    axis.jog_at = time.monotonic()
         elif msg.mode in (GimbalCommand.MOVE, GimbalCommand.RELATIVE):
             speed = msg.speed or self.p.move_speed
             for name, axis in self.axes.items():
@@ -293,6 +308,11 @@ class GimbalNode(Node):
         dt = min(0.1, now - self._previous)
         self._previous = now
         for axis in self.axes.values():
+            if axis.jog and now - axis.jog_at > self.p.jog_timeout_s:
+                axis.jog = 0.0                     # its "stop" never came
+                axis.target = axis.angle
+                self.get_logger().warning(f"{axis.name} jog not refreshed -- stopped",
+                                          throttle_duration_sec=5.0)
             if axis.jog:
                 new = axis.clamp(axis.angle + axis.jog * dt)
                 axis.target = new
@@ -306,6 +326,12 @@ class GimbalNode(Node):
             if abs(new - axis.angle) >= 0.05:
                 axis.angle = new
                 self._write(axis, new)
+        for axis in self.axes.values():
+            if (axis.idle_release_s > 0 and not axis.released and not axis.jog
+                    and abs(axis.target - axis.angle) < 0.05
+                    and now - axis.still_since >= axis.idle_release_s):
+                self._release(axis)
+                axis.released = True
         moving = any(a.jog or abs(a.target - a.angle) >= 0.05 for a in self.axes.values())
         if not moving and self._fast:
             self._fast = False

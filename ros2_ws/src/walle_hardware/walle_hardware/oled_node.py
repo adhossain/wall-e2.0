@@ -127,12 +127,15 @@ class OledNode(Node):
         except ValueError:
             return
 
-        def cm(side: dict | None) -> float:
-            # inf = nothing in range, nan = no data -- as the Range topics said
+        def cm(side: dict | None):
+            # inf = nothing in range, nan = no data, "err" = the sensor reports a fault
             side = side or {}
             if side.get("distance") is not None:
                 return float(side["distance"])
-            return math.inf if str(side.get("fault", "")).startswith("no echo") else math.nan
+            fault = str(side.get("fault", ""))
+            if fault.startswith("no echo"):
+                return math.inf
+            return "err" if fault and not fault.startswith("no reading") else math.nan
         self.distance, self.rear = cm(status.get("front")), cm(status.get("rear"))
 
     def _on_ui(self, msg: String) -> None:
@@ -178,6 +181,8 @@ class OledNode(Node):
         percent = int(round(self.battery.percentage * 100)) if self.battery else 0
         text((0, 39), f"Bat {volts:.2f}V {percent}%")
         def show(cm):
+            if isinstance(cm, str):
+                return cm
             if cm is None or math.isnan(cm):
                 return "-"                          # no data: sensor silent
             return ">2m" if math.isinf(cm) else f"{cm:.0f}cm"
