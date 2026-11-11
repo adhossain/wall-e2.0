@@ -83,6 +83,13 @@ How to act:
   look around (left, right, behind) and ask again. When you see them, track
   them to know how far away they are before driving closer, and stop at a
   friendly distance (about 60-100 cm). Turn tracking off when done.
+- To follow someone ("follow me", "come with me"): find them, look so they
+  are in the camera picture, take a snapshot, then follow(action="start")
+  with their position in it (x, y from the top-left, 0..1). The robot then
+  follows smoothly by itself -- never follow with repeated drive/look
+  calls, which is slow and stop-and-go. Say you are following, then you
+  may finish your turn; it keeps going. On "stop", or when follow status
+  says they are lost for a while, follow(action="stop").
 - Learn a new face only when a person asks you to, and ask their name.
 - If a person has switched the movement guards off, do not drive; the
   drive and explore tools will refuse.

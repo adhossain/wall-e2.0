@@ -189,7 +189,9 @@ How it works:
 - `walle_web/walle_mcp.py` is that MCP server (stdlib only): `get_status`,
   `get_surroundings`, `look` (turns the head, returns a photo), `drive`
   (a measured distance on a fixed steering), `explore` (the Avoid mode for
-  N seconds), `stop`, `say` (espeak-ng, English or Bangla), `remember`
+  N seconds), `follow` (starts the vision node's followDrive on a point in
+  the picture, so following runs at ~12 fps on the robot, not one Claude
+  round trip per step), `stop`, `say` (espeak-ng, English or Bangla), `remember`
   (notes in `~/.walle/claude/memory.md`, fed back into its instructions),
   and for the HuskyLens on the head: `who_is_there` (faces/objects with
   learned names, bearing from the nose, head ToF distance), `husky_mode`,

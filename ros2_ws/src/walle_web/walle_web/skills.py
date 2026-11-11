@@ -183,6 +183,50 @@ class SkillsMixin:
                 "own. Ask the person to switch them back on.")}
         return None
 
+    def follow(self, action: str = "start", x: float = 0.5, y: float = 0.5) -> dict:
+        """Follow a person on the robot's own loop (vision followDrive, ~12
+        frames a second): the camera stays on them and the car drives to hold
+        the distance they were at when picked. Claude only starts, checks and
+        stops it -- one drive/look round trip per step took seconds and made
+        following stop-and-go. x, y: where the person is in the camera
+        picture (0..1, from the left/top), e.g. read off a snapshot."""
+        action = str(action or "start").strip().lower()
+        if action in ("stop", "off"):
+            self.vision("mode none")
+            self.drive_pub.publish(DriveCommand(speed=0.0, steer=0.0, source="claude"))
+            return {"status": "ok", "following": False}
+        if action == "status":
+            return {"status": "ok", "following": self.mode() == "followDrive",
+                    **self._follow_info()}
+        blocked = self._guards_off()
+        if blocked:
+            return blocked
+        x, y = max(0.0, min(1.0, float(x))), max(0.0, min(1.0, float(y)))
+        self.husky_track_pub.publish(String(data="off"))   # the follower aims the head itself
+        self.behaviour("none")
+        self.vision("mode followDrive")
+        self.vision("drive on")
+        time.sleep(0.5)                                     # let the mode switch land
+        self.vision(f"select {x} {y}")
+        deadline = time.monotonic() + 4.0
+        info = {}
+        while time.monotonic() < deadline:
+            time.sleep(0.3)
+            info = self._follow_info()
+            if info.get("locked"):
+                return {"status": "ok", "following": True, **info,
+                        "note": "the robot now follows on its own; you can talk meanwhile. "
+                                "follow(action='status') to check, follow(action='stop') to end."}
+        self.vision("mode none")
+        return {"status": "error", "following": False, **info,
+                "message": "could not lock on anything at that spot -- take a snapshot and "
+                           "give the person's position (x, y from the top-left, 0..1)"}
+
+    def _follow_info(self) -> dict:
+        info = self.node_status("vision").get("camera", {}).get("follow") or {}
+        keep = ("kind", "locked", "note", "distance_m", "hold_m", "speed", "bearing")
+        return {k: info.get(k) for k in keep if k in info}
+
     def drive_distance(self, distance_cm: float, steer: float = 0.0, speed: float = 40.0) -> dict:
         """Drive a measured distance (negative = reverse) on a fixed steering."""
         limit = float(config.CLAUDE_MAX_DRIVE_CM)

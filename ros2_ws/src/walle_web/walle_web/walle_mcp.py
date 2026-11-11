@@ -139,6 +139,12 @@ def track(args: dict) -> list[dict]:
     return _text(_command("claudeTrack", {"target": str(args.get("target", "off"))}))
 
 
+def follow(args: dict) -> list[dict]:
+    return _text(_command("claudeFollow", {"action": str(args.get("action", "start")),
+                                           "x": args.get("x", 0.5), "y": args.get("y", 0.5)},
+                          timeout=20.0))
+
+
 def lights(args: dict) -> list[dict]:
     return _text(_command("claudeLights", {k: args.get(k, 0) for k in ("r", "g", "b")}
                           | {"mode": args.get("mode", "")}))
@@ -212,6 +218,18 @@ TOOLS = {
               "nearest the middle now, learned or not), or 'off'. Only the head moves; you "
               "still drive with drive.",
               {"target": {"type": "string"}}),
+    "follow": (follow,
+               "Follow a person (or a thing) and keep driving after them, smoothly and on "
+               "your own: the robot tracks them ~12 times a second, keeps the camera on them "
+               "and drives to hold the distance they were at when you started. Use this for "
+               "'follow me' -- NOT a loop of drive/look calls, which is slow and jerky. "
+               "action 'start' with x, y = where the person is in the camera picture "
+               "(0..1 from the left and from the top; take a snapshot first and read it off, "
+               "e.g. their chest or face); 'status' to check (locked, distance_m, note says "
+               "'lost' if they went out of view); 'stop' to end. It returns as soon as it "
+               "has locked on, so you can keep talking while it follows.",
+               {"action": {"type": "string", "enum": ["start", "status", "stop"]},
+                "x": NUMBER, "y": NUMBER}),
     "lights": (lights,
                "Set the body LEDs. mode: off, solid, breathe, flowing (optional colour r, g, "
                "b 0-255), police, rainbow.",
@@ -227,7 +245,7 @@ TOOLS = {
 }
 REQUIRED = {"look": [], "drive": ["distance_cm"], "say": ["text"], "remember": ["note"],
             "husky_mode": ["mode"], "learn_face": ["name"], "track": ["target"],
-            "lights": ["mode"]}
+            "lights": ["mode"], "follow": ["action"]}
 
 
 def _tool_list() -> list[dict]:

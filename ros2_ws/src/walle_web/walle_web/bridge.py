@@ -799,6 +799,9 @@ class Bridge(SkillsMixin, Node):
                 return self.husky_mode(data.get("mode", ""))
             if title == "claudeLearn":
                 return self.learn(data.get("name", ""))
+            if title == "claudeFollow":
+                return self.follow(str(data.get("action", "start")), data.get("x", 0.5),
+                                   data.get("y", 0.5))
             if title == "claudeTrack":
                 return self.track(str(data.get("target", "off")))
             if title == "claudeLights":
