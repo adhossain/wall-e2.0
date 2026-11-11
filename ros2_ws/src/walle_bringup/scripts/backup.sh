@@ -53,7 +53,7 @@ find claude/project -name '*.jsonl' -type f -exec gzip -9 -n -f {} +
 cp -p "$HOME/.claude/settings.json" claude/ 2>/dev/null || true
 
 # -- Robot state not in git ------------------------------------------------------
-rsync -a --delete --exclude /voice/ "$HOME/.walle/" walle/    # not the voice recordings
+rsync -a --delete --exclude /voice/ --exclude /gemini_key "$HOME/.walle/" walle/    # not the voice recordings or the API key
 
 # -- System reference copies -------------------------------------------------------
 mkdir -p system

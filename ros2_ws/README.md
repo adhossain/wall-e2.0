@@ -219,8 +219,13 @@ they are removed from its `.onnx.json` (original kept as `.orig`).
 on the robot's own mic (the Codec Zero on the Pi Zero) with Vosk
 (`~/.local/share/vosk`, English small model). Say "Hey WALL-E", wait for
 the beep, then say the request; the pause at the end sends it to Claude.
-It is deaf while WALL-E talks or works. English only -- for Bangla use
-the console's Mic button. Settings: `web.voice.*`.
+It is deaf while WALL-E talks or works. Vosk only catches the wake phrase:
+the request itself is written down by Google Gemini (`walle_web/stt.py`),
+which understands English, Bangla and the two mixed. Put the API key (free
+from Google AI Studio) in `~/.walle/gemini_key` (one line, `chmod 600`; the
+backup skips it). Without a key or internet it falls back to Vosk, English
+only. Health check: "Voice to text". Settings: `web.voice.*` (`stt`,
+`gemini_model`, `gemini_backup_model`: asked too if the first is slow).
 
 ## Calibration: redo everything positional
 

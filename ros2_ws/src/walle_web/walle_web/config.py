@@ -87,6 +87,12 @@ VOICE_WAKE = True           # listen on the robot's mic while Claude mode is on
 VOSK_DIR = "~/.local/share/vosk"     # python/ (unpacked wheel) and models/
 VOSK_MODEL = "vosk-model-small-en-us-0.15"
 VOICE_COMMAND_S = 8.0       # after the beep, how long to wait for the sentence
+VOICE_STT = "gemini"        # who writes down the sentence: gemini (English + Bangla, online,
+                            # key in ~/.walle/gemini_key) or vosk (offline, English only)
+GEMINI_MODEL = "gemini-3.5-flash-lite"   # fast; the full Flash models were overloaded on the free tier
+GEMINI_BACKUP_MODEL = "gemini-3.5-flash"  # also asked if the first hasn't answered in GEMINI_HEDGE_S
+GEMINI_HEDGE_S = 3.0
+GEMINI_TIMEOUT_S = 8.0
 
 # -- Claude mode (claude_mode.py) ----------------------------------------------------
 CLAUDE_COMMAND = ""         # "" = find Claude Code on PATH, ~/.local/bin or the VS Code extension
@@ -121,7 +127,9 @@ PARAMETERS = {
     "tts.voice_en": "TTS_VOICE_EN", "tts.voice_bn": "TTS_VOICE_BN",
     "tts.bn_speaker": "TTS_BN_SPEAKER", "tts.length_scale": "TTS_LENGTH_SCALE",
     "voice.wake": "VOICE_WAKE", "voice.vosk_dir": "VOSK_DIR", "voice.vosk_model": "VOSK_MODEL",
-    "voice.command_s": "VOICE_COMMAND_S",
+    "voice.command_s": "VOICE_COMMAND_S", "voice.stt": "VOICE_STT",
+    "voice.gemini_model": "GEMINI_MODEL", "voice.gemini_timeout_s": "GEMINI_TIMEOUT_S",
+    "voice.gemini_backup_model": "GEMINI_BACKUP_MODEL", "voice.gemini_hedge_s": "GEMINI_HEDGE_S",
     "claude.command": "CLAUDE_COMMAND", "claude.model": "CLAUDE_MODEL",
     "claude.timeout_s": "CLAUDE_TIMEOUT_S", "claude.forget_s": "CLAUDE_FORGET_S",
     "claude.max_drive_cm": "CLAUDE_MAX_DRIVE_CM", "claude.max_speed": "CLAUDE_MAX_SPEED",

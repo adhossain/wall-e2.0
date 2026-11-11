@@ -15,7 +15,10 @@ its CPU, so this works with the robot asleep too, and a command wakes it.
 
 Vosk and its English model live in ~/.local/share/vosk (python/ is the
 unpacked wheel, models/ the model folders); voice.* in walle.yaml.
-English only: Vosk has no Bangla model -- use the console's Mic button.
+Vosk alone is English only. With voice.stt = gemini (the default) and a key
+in ~/.walle/gemini_key, the sentence after the beep is written down by Gemini
+instead (stt.py): English, Bangla, or both mixed. Vosk's own text is the
+fallback when Gemini can't be reached.
 """
 
 from __future__ import annotations
@@ -33,6 +36,7 @@ from pathlib import Path
 import numpy as np
 
 from . import config
+from . import stt
 from .audio import AudioUnavailable
 from .audio import link as audio_link
 
@@ -93,10 +97,13 @@ class WakeListener(threading.Thread):
         self._recent: collections.deque = collections.deque()   # pre-roll before the wake phrase
         self._recent_bytes = 0
         self._recording: list[bytes] = []
+        self._speech: list[bytes] = []          # the command after the beep, for Gemini
+        self.stt_used = ""
 
     def status(self) -> dict:
         return {"enabled": bool(config.VOICE_WAKE), "state": self.state,
-                "error": self.error, "heard": self.heard}
+                "error": self.error, "heard": self.heard,
+                "stt": "gemini" if stt.available() else "vosk", "stt_used": self.stt_used}
 
     def _active(self) -> bool:
         return bool(config.VOICE_WAKE) and self.bridge.claude.enabled
@@ -173,6 +180,7 @@ class WakeListener(threading.Thread):
         self._parts: list[str] = []
         self._chunks = self._audio_bytes = 0     # diagnostics for the log line below
         self._recording = list(self._recent)
+        self._speech = []
         self._peak_db = -120.0
         self.state = "command"
 
@@ -206,6 +214,7 @@ class WakeListener(threading.Thread):
         if heard_s <= BEEP_SKIP_S:
             self._quiet_since = heard_s
             return                                  # the beep: not speech, not fed to Vosk
+        self._speech.append(chunk)
         if self._command.AcceptWaveform(chunk):
             self._parts.append(json.loads(self._command.Result()).get("text", ""))
         level = _level_db(chunk)
@@ -223,13 +232,22 @@ class WakeListener(threading.Thread):
             return
         self._parts.append(json.loads(self._command.FinalResult()).get("text", ""))
         text = " ".join(part for part in self._parts if part).strip()
+        self.stt_used = "vosk"
+        if self._spoke and stt.available():         # silence is not worth a request
+            try:
+                text = stt.transcribe(b"".join(self._speech), RATE)
+                self.stt_used = "gemini"
+            except stt.SttError as exc:
+                log.warning("%s -- using Vosk's %r", exc, text)
+        self._speech = []
         # One line per command, so "it heard nothing" can be told apart:
         # no audio arriving, too quiet for the speech threshold, or heard
         # but not understood.
         log.info("command window: %.1f s, %d chunks = %.1f s of audio, background %.0f dB, "
-                 "peak %.0f dB (speech needs %.0f), spoke=%s, text=%r",
+                 "peak %.0f dB (speech needs %.0f), spoke=%s, %s text=%r",
                  now - self._command_started, self._chunks, self._audio_bytes / (2 * RATE),
-                 self._floor_db, self._peak_db, self._floor_db + SPEECH_DB, self._spoke, text)
+                 self._floor_db, self._peak_db, self._floor_db + SPEECH_DB, self._spoke,
+                 self.stt_used, text)
         self._save_recording(text)
         self._reset_wake()
         if not text:

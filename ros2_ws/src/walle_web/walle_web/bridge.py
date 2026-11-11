@@ -1007,6 +1007,8 @@ class Bridge(SkillsMixin, Node):
         reason = health.get("reason", "")
         items.append(item("Audio", health.get("available") or reason == "disabled in config",
                           reason))
+        from . import stt
+        items.append(item("Voice to text", *stt.check()))
         return items
 
     def lidar_view(self) -> dict:

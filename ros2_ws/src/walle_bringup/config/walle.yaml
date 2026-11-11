@@ -348,6 +348,14 @@ web:
       vosk_dir: ~/.local/share/vosk   # python/ = unpacked vosk wheel, models/ = model folders
       vosk_model: vosk-model-small-en-us-0.15
       command_s: 8.0               # after the beep, how long to wait for the sentence
+      stt: gemini                  # gemini = Google writes down the sentence (English + Bangla,
+                                   # key in ~/.walle/gemini_key); vosk = offline, English only.
+                                   # Without a key or internet it falls back to vosk by itself.
+      gemini_model: gemini-3.5-flash-lite   # ~2 s; 2.5-flash is retired, the full 3.x Flash
+                                            # models were overloaded / rate-limited on the free tier
+      gemini_backup_model: gemini-3.5-flash   # Google's answer time is uneven (2 s, then 12 s):
+      gemini_hedge_s: 3.0          # unanswered after this, the backup is asked too; first answer wins
+      gemini_timeout_s: 8.0        # then Vosk's text is used
     claude:                        # Autonomy > Claude mode (README: "Claude mode")
       command: ""                  # "" = find Claude Code on PATH / ~/.local/bin / VS Code extension
       model: sonnet                # opus thinks harder but answers slower
