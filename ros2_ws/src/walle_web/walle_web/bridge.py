@@ -418,6 +418,17 @@ class Bridge(SkillsMixin, Node):
             self.get_logger().warning(self.last_event)
             self.buzzer("alert")
             self.leds("flash 255 40 0 0.4")
+            if config.LOW_BATTERY_SPEECH:
+                threading.Thread(target=self._say_low_battery, daemon=True,
+                                 name="low-battery-speech").start()
+
+    def _say_low_battery(self) -> None:
+        """The spoken warning, after the alert tone (both on the speaker)."""
+        time.sleep(0.6)                         # let the tone finish first
+        try:
+            audio_link().speak(config.LOW_BATTERY_SPEECH, "en")
+        except Exception as exc:                # no sound card, no voice: the tone is enough
+            self.get_logger().warning(f"low battery speech failed: {exc}")
 
     def _on_motion(self, msg: String) -> None:
         self.last_event = f"motion detected at {msg.data}"

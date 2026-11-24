@@ -75,6 +75,9 @@ AWAKE_GOVERNOR = ""         # "" = whatever the system had at start-up
 PAUSE_CAMERA = True         # asleep: camera stopped (camera_ros "paused"), video not relayed
 SLEEP_CAMERA_FPS = 10       # only if PAUSE_CAMERA is False; 0 = leave it alone
 AWAKE_CAMERA_FPS = 30
+# Said after the alert tone when the battery turns low (at most once a minute,
+# with the tone); "" = tone only.
+LOW_BATTERY_SPEECH = "My battery is low. Please charge me."
 
 # -- Speech (audio.py) ---------------------------------------------------------------
 TTS_ENGINE = "piper"        # piper = natural offline voices; espeak = robot voice
@@ -126,6 +129,7 @@ PARAMETERS = {
     "power.idle_timeout_s": "IDLE_TIMEOUT_S", "power.sleep_governor": "SLEEP_GOVERNOR",
     "power.awake_governor": "AWAKE_GOVERNOR",
     "power.pause_camera": "PAUSE_CAMERA", "power.sleep_camera_fps": "SLEEP_CAMERA_FPS", "power.awake_camera_fps": "AWAKE_CAMERA_FPS",
+    "power.low_battery_speech": "LOW_BATTERY_SPEECH",
     "tts.engine": "TTS_ENGINE", "tts.piper_dir": "PIPER_DIR",
     "tts.voice_en": "TTS_VOICE_EN", "tts.voice_bn": "TTS_VOICE_BN",
     "tts.bn_speaker": "TTS_BN_SPEAKER", "tts.length_scale": "TTS_LENGTH_SCALE",

@@ -339,6 +339,7 @@ web:
       pause_camera: true           # camera at ~1 fps and not relayed while asleep
       sleep_camera_fps: 10         # used only with pause_camera: false; 0 = unchanged
       awake_camera_fps: 30
+      low_battery_speech: "My battery is low. Please charge me."   # after the alert tone; "" = tone only
     tts:                           # the robot's speaking voice (Claude mode's say)
       engine: piper                # piper = natural offline voices; espeak = robot voice
       piper_dir: ~/.local/share/piper
