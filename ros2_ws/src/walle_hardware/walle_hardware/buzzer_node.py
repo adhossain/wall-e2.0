@@ -2,10 +2,9 @@
 The robot's beeps and tunes, played on the speaker (the Codec Zero sound
 board) rather than the HAT's passive buzzer.
 
-The HAT's buzzer sits on GPIO18, which is also the I2S bit clock the sound
-board needs; claiming it as a GPIO output takes the pin away from the audio,
-so the buzzer stays silent (it is soldered on, and the 1.5-3 MHz bit clock it
-now sees is far above hearing). The tones are synthesised here and played
+The HAT's buzzer was on GPIO18, which is the I2S bit clock the sound board
+needs (claiming it as a GPIO output takes the pin away from the audio), so
+it is disconnected (2026-11-25). The tones are synthesised here and played
 through ALSA's shared "walle_out" device (dmix, /etc/asound.conf), so they
 mix with speech instead of waiting for it.
 

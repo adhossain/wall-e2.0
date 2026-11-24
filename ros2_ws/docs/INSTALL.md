@@ -81,7 +81,7 @@ lidar, IMU and all the decision-making.
 | PCA9685 channels 8-15 | the HAT's motor driver: left motor = port 1 (M2), right = port 2 (M1) |
 | PCA9685 channel 3 | steering servo (the header printed "CH4": the silkscreen is offset by one) |
 | PCA9685 channels 2 / 4 | gimbal pan / tilt |
-| GPIO18, 19, 20, 21 | I2S to the Codec Zero (section 7). GPIO18 is also the HAT buzzer's pin: the buzzer stays soldered on but is never driven; beeps play on the speaker |
+| GPIO18, 19, 20, 21 | I2S to the Codec Zero (section 7). The HAT buzzer, which shared GPIO18, is disconnected (2026-11-25); beeps play on the speaker |
 | GPIO12 | IR receiver (HAT port) |
 | GPIO10 (SPI MOSI) | WS2812 LED strip (HAT port), 16 LEDs |
 | GPIO26 | heatsink fan, through an NPN switch (the kernel's gpio-fan overlay: on at 60 °C) |
@@ -411,16 +411,16 @@ Pi 4 with jumper wires, since the Robot HAT covers the header. (Until
 | codec DIN (speaker data) | 40 | GPIO21 |
 
 The pins are fixed: the Pi 4's I2S only comes out on GPIO18-21. The HAT's
-buzzer shares GPIO18, so nothing may claim that pin as a GPIO: the `buzzer`
-node now plays its beeps on the speaker.
+buzzer used GPIO18, so it is disconnected, and the `buzzer` node plays its
+beeps on the speaker. Nothing else may claim GPIO18 as a GPIO.
 
 `setup_pi.sh` runs `walle_bringup/scripts/audio_setup.sh`, which:
 
 1. builds and installs our overlay `walle_bringup/alsa/walle-codeczero.dts` and
    adds `dtoverlay=walle-codeczero` to `/boot/firmware/config.txt` (reboot).
    It makes the Pi the I2S clock master. The official `rpi-codeczero` makes
-   the codec the master, and that fails here ("I2S SYNC error"): the HAT's
-   buzzer on GPIO18 loads the codec's bit clock too much,
+   the codec the master, and that failed here ("I2S SYNC error") while the
+   HAT's buzzer was still on GPIO18, loading the codec's bit clock,
 2. installs `walle_bringup/alsa/asound.conf` as `/etc/asound.conf`: shared
    devices `walle_out` (dmix) and `walle_in` (dsnoop), so speech, beeps and
    the mic work from several programs at once,

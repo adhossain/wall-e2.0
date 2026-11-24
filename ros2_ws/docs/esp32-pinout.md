@@ -326,7 +326,7 @@ resistors from some of them.
 |---|---|
 | I2C (GPIO2/3) | the HAT's PCA9685 (0x5F), the MPU6050 IMU (0x68), the Codec Zero's DA7212 (0x1A) |
 | GPIO14 / 15 (pins 8 / 10) | serial link to the ESP32 |
-| GPIO18 / 19 / 20 / 21 | I2S to the Codec Zero: BCLK, LRCLK, mic data in, speaker data out. GPIO18 is also the HAT buzzer's pin; the buzzer is never driven (beeps play on the speaker) |
+| GPIO18 / 19 / 20 / 21 | I2S to the Codec Zero: BCLK, LRCLK, mic data in, speaker data out. The HAT buzzer that shared GPIO18 is disconnected; beeps play on the speaker |
 | GPIO12 | IR receiver (HAT port) |
 | GPIO10 (SPI MOSI) | WS2812 LEDs (HAT port) |
 | GPIO26 | heatsink fan (NPN switch, kernel gpio-fan) |
