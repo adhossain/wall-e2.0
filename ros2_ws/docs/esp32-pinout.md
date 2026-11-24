@@ -8,9 +8,9 @@ Installing everything from scratch: [INSTALL.md](INSTALL.md).
 | Connected to | Hardware |
 |---|---|
 | **ESP32** | both motor encoders, ADS1115 (battery voltage sensor, ACS712 current sensor, cliff sensor), three VL53L1X laser ToF sensors (the sonars are gone), HuskyLens, OLED, and later the INA219 |
-| **Pi 4** | Robot HAT (PCA9685: motors, steering, pan/tilt; MPU6050 IMU; buzzer; WS2812 LED port; IR receiver port), camera (CSI ribbon), ESP32 (serial link), heatsink fan (GPIO26), RPLIDAR C1 (USB), Pi Zero audio (USB) |
+| **Pi 4** | Robot HAT (PCA9685: motors, steering, pan/tilt; MPU6050 IMU; buzzer; WS2812 LED port; IR receiver port), Codec Zero sound board (I2S), camera (CSI ribbon), ESP32 (serial link), heatsink fan (GPIO26), RPLIDAR C1 (USB) |
 
-The lidar and the Pi Zero are USB devices and stay on the Pi; the fan
+The lidar (USB) and the sound board (I2S) stay on the Pi; the fan
 is switched by the Pi's own kernel.
 
 ## Overview
@@ -324,13 +324,13 @@ resistors from some of them.
 
 | Pi pin / port | Used by |
 |---|---|
-| I2C (GPIO2/3) | the HAT's PCA9685 (0x5F) and the MPU6050 IMU (0x68) |
+| I2C (GPIO2/3) | the HAT's PCA9685 (0x5F), the MPU6050 IMU (0x68), the Codec Zero's DA7212 (0x1A) |
 | GPIO14 / 15 (pins 8 / 10) | serial link to the ESP32 |
-| GPIO18 | buzzer (on the HAT) |
+| GPIO18 / 19 / 20 / 21 | I2S to the Codec Zero: BCLK, LRCLK, mic data in, speaker data out. GPIO18 is also the HAT buzzer's pin; the buzzer is never driven (beeps play on the speaker) |
 | GPIO12 | IR receiver (HAT port) |
 | GPIO10 (SPI MOSI) | WS2812 LEDs (HAT port) |
 | GPIO26 | heatsink fan (NPN switch, kernel gpio-fan) |
 | GPIO25 | reserved: night-vision IR LEDs |
 | CSI | camera |
-| USB | RPLIDAR C1, Pi Zero audio link, ESP32 (only for flashing) |
-| **Freed** | GPIO 4, 5, 6, 7, 13, 19, 23, 24 (encoders and the removed sonars) |
+| USB | RPLIDAR C1, ESP32 (only for flashing) |
+| **Freed** | GPIO 4, 5, 6, 7, 13, 23, 24 (encoders and the removed sonars) |

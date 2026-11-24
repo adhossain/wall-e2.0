@@ -1,0 +1,77 @@
+// WALL-E: the Raspberry Pi Codec Zero (DA7212) on the Pi 4's I2S pins, with
+// the PI as the I2S clock master.
+//
+// Why not the official rpi-codeczero overlay: it makes the codec the clock
+// master, and on this robot the codec's bit clock arrives too weak to use --
+// GPIO18 (BCLK) is also the Robot HAT's buzzer pin, and the buzzer circuit
+// (soldered on) loads the line. The Pi's own pin driver copes; playback with
+// rpi-codeczero ends in "bcm2835-i2s: I2S SYNC error!" and a stuck stream.
+//
+// The codec runs from the board's 11.2896 MHz crystal; with the Pi as master
+// the da7213 driver puts its PLL in sample-rate-matching mode on its own
+// (the "mclk" fixed clock below turns that automatic handling on).
+//
+// Wiring: BCLK GPIO18 (pin 12), LRCLK GPIO19 (35), codec DOUT -> GPIO20 (38),
+// GPIO21 (40) -> codec DIN, SDA/SCL GPIO2/3 (codec at 0x1A).
+// Installed by scripts/audio_setup.sh as /boot/firmware/overlays/walle-codeczero.dtbo
+/dts-v1/;
+/plugin/;
+
+/ {
+	compatible = "brcm,bcm2835";
+
+	fragment@0 {
+		target = <&i2s_clk_producer>;
+		__overlay__ { status = "okay"; };
+	};
+
+	fragment@1 {
+		target-path = "/";
+		__overlay__ {
+			codeczero_mclk: codeczero-mclk {
+				compatible = "fixed-clock";
+				#clock-cells = <0>;
+				clock-frequency = <11289600>;
+			};
+		};
+	};
+
+	fragment@2 {
+		target = <&i2c_arm>;
+		__overlay__ {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "okay";
+
+			codeczero_codec: da7212@1a {
+				compatible = "dlg,da7212";
+				reg = <0x1a>;
+				#sound-dai-cells = <0>;
+				clocks = <&codeczero_mclk>;
+				clock-names = "mclk";
+				status = "okay";
+			};
+		};
+	};
+
+	fragment@3 {
+		target-path = "/";
+		__overlay__ {
+			sound-codeczero {
+				compatible = "simple-audio-card";
+				simple-audio-card,name = "Zero";
+				simple-audio-card,format = "i2s";
+				simple-audio-card,bitclock-master = <&codeczero_cpu>;
+				simple-audio-card,frame-master = <&codeczero_cpu>;
+				status = "okay";
+
+				codeczero_cpu: simple-audio-card,cpu {
+					sound-dai = <&i2s_clk_producer>;
+				};
+				simple-audio-card,codec {
+					sound-dai = <&codeczero_codec>;
+				};
+			};
+		};
+	};
+};

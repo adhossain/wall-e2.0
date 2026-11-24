@@ -8,7 +8,7 @@
 #   1. apt packages (Python hardware libs, rplidar_ros, laser_filters)
 #   2. boot config lines (I2C, SPI, UART, fan) and the serial console off
 #   3. hardware groups for your user
-#   4. netplan profile for the Pi Zero USB link
+#   4. sound board (Codec Zero on I2S): overlay, /etc/asound.conf, mixer
 #   5. ESP32 toolchain (arduino-cli, esp32 core, libraries)
 #   6. camera_ros (git submodule + patch), rosdep, colcon build
 #   7. HTTPS certificate, systemd services (walle, wall-e-camera)
@@ -82,7 +82,7 @@ fi
 step "Hardware groups for $USER_NAME"
 # On Ubuntu's Pi image /dev/gpiochip*, /dev/i2c-* and /dev/spidev* belong to
 # dialout; Raspberry Pi OS uses gpio/i2c/spi. Join whichever exist.
-for group in dialout video gpio i2c spi; do
+for group in dialout video gpio i2c spi audio; do
     if getent group "$group" >/dev/null && ! id -nG "$USER_NAME" | tr ' ' '\n' | grep -qx "$group"; then
         sudo usermod -aG "$group" "$USER_NAME"; ok "added to $group"; REBOOT=1
     fi
@@ -97,13 +97,8 @@ if sudo visudo -cf "$BRINGUP/sudoers/walle-power" >/dev/null; then
   sudo install -m 440 "$BRINGUP/sudoers/walle-power" /etc/sudoers.d/walle-power && ok "power buttons + lidar USB power allowed"
 fi
 
-step "Pi Zero USB link (usb0, 192.168.7.1/24, no gateway)"
-if [ ! -f /etc/netplan/60-usb-link.yaml ]; then
-    sudo install -m 600 "$BRINGUP/netplan/60-usb-link.yaml" /etc/netplan/60-usb-link.yaml
-    sudo netplan generate && ok "netplan profile installed (applies on reboot)"
-else
-    echo "    already installed"
-fi
+step "Sound board (Raspberry Pi Codec Zero on the I2S pins)"
+"$BRINGUP/scripts/audio_setup.sh"
 
 step "Retiring the old firmware's service, if present"
 if systemctl list-unit-files 2>/dev/null | grep -q '^rasptank.service'; then

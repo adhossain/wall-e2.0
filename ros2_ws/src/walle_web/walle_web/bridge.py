@@ -235,6 +235,9 @@ class Bridge(SkillsMixin, Node):
         self.last_activity = time.monotonic()
         self.power_error = ""
         self._camera_reasserted = 0.0
+        self._camera_job_lock = threading.Lock()
+        self._camera_job_running = False
+        self._camera_job_next = None
         current = self._read_cpufreq("scaling_governor")
         # A restart while asleep would otherwise adopt the sleep governor as
         # the awake one and leave the CPU slow for good.
@@ -549,8 +552,9 @@ class Bridge(SkillsMixin, Node):
         def apply() -> None:
             error = self.set_params("camera", {"FrameDurationLimits": [duration, duration]})
             if error:
-                self.get_logger().warning(f"camera frame rate unchanged: {error}")
-        threading.Thread(target=apply, daemon=True).start()
+                self.get_logger().warning(f"camera frame rate unchanged: {error}",
+                                          throttle_duration_sec=300.0)
+        self._camera_job(apply)
 
     def _set_camera_paused(self, paused: bool) -> None:
         """Asleep (with PAUSE_CAMERA): stop the camera outright -- sensor
@@ -560,14 +564,41 @@ class Bridge(SkillsMixin, Node):
         thread, so the rate lands on the running camera)."""
         def apply() -> None:
             error = self.set_params("camera", {"paused": paused})
+            if error and "not available" in error:
+                return                              # no camera at all: nothing to slow down
             if error and paused:
-                self.get_logger().warning(f"camera pause failed ({error}); slowest frame rate instead")
+                self.get_logger().warning(f"camera pause failed ({error}); slowest frame rate instead",
+                                          throttle_duration_sec=300.0)
                 self._set_camera_fps(CAMERA_SLOWEST_FPS)
             elif error:
-                self.get_logger().warning(f"camera resume failed: {error}")
+                self.get_logger().warning(f"camera resume failed: {error}", throttle_duration_sec=300.0)
             if not paused:
                 self._set_camera_fps(config.AWAKE_CAMERA_FPS)
-        threading.Thread(target=apply, daemon=True).start()
+        self._camera_job(apply)
+
+    def _camera_job(self, job) -> None:
+        """Camera parameter calls run in a background thread, one at a time:
+        a camera that is crash-looping used to collect a new waiting thread
+        every 30 s. A request made while one is running is dropped, except
+        that the last one asked for runs after it (wake after sleep)."""
+        with self._camera_job_lock:
+            if self._camera_job_running:
+                self._camera_job_next = job
+                return
+            self._camera_job_running = True
+
+        def run(first) -> None:
+            job_now = first
+            while job_now is not None:
+                try:
+                    job_now()
+                except Exception as exc:            # noqa: BLE001 -- never kill the console
+                    self.get_logger().warning(f"camera setting failed: {exc!r}")
+                with self._camera_job_lock:
+                    job_now, self._camera_job_next = self._camera_job_next, None
+                    if job_now is None:
+                        self._camera_job_running = False
+        threading.Thread(target=run, args=(job,), name="camera-params", daemon=True).start()
 
     def _camera_asleep(self) -> None:
         if config.PAUSE_CAMERA:
@@ -607,7 +638,7 @@ class Bridge(SkillsMixin, Node):
         self._set_governor(config.SLEEP_GOVERNOR)
         self._camera_asleep()
         self._camera_reasserted = time.monotonic()
-        threading.Thread(target=audio_link().sleep_zero, daemon=True).start()
+        threading.Thread(target=audio_link().stop_speaker, daemon=True).start()
         video = "camera paused" if config.PAUSE_CAMERA else "video stays on"
         self.last_event = f"asleep ({reason}) -- {video}, network on; any command wakes it"
         self.get_logger().info(self.last_event)
@@ -625,7 +656,6 @@ class Bridge(SkillsMixin, Node):
             self._set_camera_paused(False)      # restarts it, then sets the awake fps
         else:
             self._set_camera_fps(config.AWAKE_CAMERA_FPS)
-        threading.Thread(target=audio_link().wake_zero, daemon=True).start()
         self.last_event = f"awake ({reason}) -- sensors back in a second or two"
         self.get_logger().info(self.last_event)
         return {"status": "ok", "sleeping": False}
@@ -647,10 +677,16 @@ class Bridge(SkillsMixin, Node):
     def _sleep_camera_fps(self) -> float:
         return CAMERA_SLOWEST_FPS if config.PAUSE_CAMERA else config.SLEEP_CAMERA_FPS
 
+    def _camera_present(self) -> bool:
+        """Is camera_ros's parameter service there? Cheap (graph lookup, no
+        call). With no camera at all, nothing should keep calling it."""
+        return self._client(SetParameters, "/camera/set_parameters").service_is_ready()
+
     def _slow_tick(self) -> None:
         # The camera service may restart mid-sleep (crash, manual restart)
         # and come back at full rate; re-assert the sleep rate now and then.
-        if self.sleeping and time.monotonic() - self._camera_reasserted > 30.0:
+        if (self.sleeping and time.monotonic() - self._camera_reasserted > 30.0
+                and self._camera_present()):
             self._camera_reasserted = time.monotonic()
             self._camera_asleep()
         if self.recorder.recording and self.imu_sub is None:
@@ -1174,47 +1210,6 @@ def _jog(axis: str, direction: int):
     return handler
 
 
-def _audio_link_reset(b: Bridge):
-    """Starts _audio_link_cycle in the background: it takes up to ~25 s, and
-    command handlers run under the dispatch lock (driving would freeze)."""
-    threading.Thread(target=_audio_link_cycle, args=(b,), daemon=True,
-                     name="audio-link-reset").start()
-    return {"status": "ok", "message": "Restarting the USB link to the audio board..."}
-
-
-def _audio_link_cycle(b: Bridge):
-    """Power-cycle the Pi 4's USB-A ports to bring back a dead USB link to
-    the Pi Zero (audio). The VL805's four ports share one power switch, and
-    sudoers allows only "uhubctl -l 1-1 -a off|on", so all of them blink
-    (the lidar reconnects too). The Zero has its own supply and keeps
-    running; only its link restarts. Seen 2026-11-11 when a flat battery's
-    undervoltage made the hub give up on the Zero's port."""
-    from .audio import link as audio_link
-    for action in ("off", "on"):
-        try:
-            done = subprocess.run(["sudo", "-n", "/usr/sbin/uhubctl", "-l", "1-1", "-a", action],
-                                  capture_output=True, text=True, timeout=15)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            b.get_logger().warning(f"audio link reset: uhubctl {action} failed: {exc}")
-            return
-        if done.returncode != 0:
-            b.get_logger().warning(f"audio link reset: uhubctl {action}: "
-                                   f"{(done.stderr or done.stdout).strip()[:200]}")
-            return
-        if action == "off":
-            time.sleep(2.0)
-    deadline = time.monotonic() + 20.0          # the Zero's gadget re-enumerates in a few seconds
-    health = {}
-    while time.monotonic() < deadline:
-        health = audio_link().health()
-        if health.get("available"):
-            b.get_logger().info("audio link reset: zero back")
-            return
-        time.sleep(1.0)
-    b.get_logger().warning(f"audio link reset: USB ports restarted but the Zero is still "
-                           f"unreachable ({health.get('reason', 'no answer')})")
-
-
 _NUDGE = {"left": ("pan", -1), "right": ("pan", +1), "up": ("tilt", -1), "down": ("tilt", +1)}
 
 
@@ -1512,7 +1507,6 @@ EXACT = {
     "down": _jog("tilt", +1),
     "UDstop": _jog("tilt", 0),
     "home": lambda b: b.gimbal(GimbalCommand.HOME),
-    "audioLinkReset": _audio_link_reset,
     # switch ports: nothing is wired to them on this car
     **{f"Switch_{n}_{s}": _no_switches for n in (1, 2, 3) for s in ("on", "off")},
     # behaviours (original names kept, clearer aliases added)

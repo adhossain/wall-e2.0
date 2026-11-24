@@ -8,6 +8,7 @@ and leaves the car braked (the bridge publishes a final stop).
 
 from __future__ import annotations
 
+import faulthandler
 import logging
 import signal
 import threading
@@ -36,6 +37,9 @@ def _spin(executor, bridge) -> None:
 
 
 def main(args=None) -> None:
+    # `kill -USR1 <pid>` prints every thread's Python stack to the journal:
+    # the console froze once (2026-11-22) and no debugger may attach here.
+    faulthandler.register(signal.SIGUSR1, all_threads=True)
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
                         datefmt="%H:%M:%S")

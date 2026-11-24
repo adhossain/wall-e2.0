@@ -24,9 +24,11 @@ HTTPS_ENABLED = True
 TLS_CERT = str(CONFIG_DIR / "certs" / "cert.pem")
 TLS_KEY = str(CONFIG_DIR / "certs" / "key.pem")
 
-# -- Audio (Pi Zero over the USB gadget link, 192.168.7.1 <-> .2) --------------
+# -- Audio (Raspberry Pi Codec Zero, DA7212, on the Pi 4's I2S pins) ------------
 AUDIO_ENABLED = True
-AUDIO_ZERO_URL = "http://192.168.7.2:8081"
+AUDIO_CARD = "Zero"                 # ALSA card id: mixer (volume) controls
+AUDIO_SPEAKER_DEVICE = "walle_out"  # shared playback (dmix), /etc/asound.conf
+AUDIO_MIC_DEVICE = "walle_in"       # shared capture (dsnoop)
 AUDIO_RATE = 48000          # DA7212 does 48k stereo only
 AUDIO_CHANNELS = 2
 AUDIO_BROWSER_RATE = 16000  # downsampled on the Pi 4 for the browser
@@ -107,7 +109,8 @@ CLAUDE_MAX_EXPLORE_S = 60
 PARAMETERS = {
     "http_host": "HTTP_HOST", "http_port": "HTTP_PORT", "https_enabled": "HTTPS_ENABLED",
     "tls_cert": "TLS_CERT", "tls_key": "TLS_KEY",
-    "audio.enabled": "AUDIO_ENABLED", "audio.zero_url": "AUDIO_ZERO_URL",
+    "audio.enabled": "AUDIO_ENABLED", "audio.card": "AUDIO_CARD",
+    "audio.speaker_device": "AUDIO_SPEAKER_DEVICE", "audio.mic_device": "AUDIO_MIC_DEVICE",
     "audio.browser_rate": "AUDIO_BROWSER_RATE", "audio.chunk": "AUDIO_CHUNK",
     "ws_compat.enabled": "WS_COMPAT_ENABLED", "ws_compat.port": "WS_COMPAT_PORT",
     "ws_compat.user": "WS_COMPAT_USER", "ws_compat.password": "WS_COMPAT_PASSWORD",

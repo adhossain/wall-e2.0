@@ -1230,22 +1230,6 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
           what.appendChild(why);
         }
         row.append(mark, what);
-        if(item.name === "Audio"){
-          // The USB link to the Pi Zero can die (a flat battery did it); this
-          // power-cycles the USB-A ports to bring it back without a reboot.
-          const reset = document.createElement("button");
-          reset.textContent = "Reset USB link";
-          reset.title = "Power-cycle the USB ports (the lidar blinks too)";
-          reset.style.marginLeft = "8px";
-          reset.addEventListener("click", async () => {
-            reset.disabled = true;
-            const result = await send("audioLinkReset");
-            if(!result || result.status !== "ok"){ reset.disabled = false; return; }
-            say("Restarting the USB link to the audio board… checking again in 15 s.");
-            setTimeout(() => $("healthBtn").click(), 15000);     // rebuilds this list
-          });
-          row.appendChild(reset);
-        }
         box.appendChild(row);
       });
       say(`${health.passed} of ${health.total} checked` +
@@ -2127,9 +2111,8 @@ document.getElementById("tankSpeaker").addEventListener("click", async (event) =
 });
 
 /* ---- speaker volume -------------------------------------------------- */
-/* The mixer lives on the Zero, so this goes browser -> Pi 4 -> Zero ->
-   amixer. Slider drags fire continuously; sending every one would queue up
-   dozens of amixer calls on a single-core ARMv6, so the last value wins
+/* Browser -> Pi 4 -> amixer on the Codec Zero. Slider drags fire
+   continuously; rather than one amixer call per pixel, the last value wins
    after a short pause. */
 let volTimer = null;
 
@@ -2142,7 +2125,7 @@ async function loadVolume() {
       document.getElementById("tankVol").value = data.percent;
       document.getElementById("tankVolOut").textContent = data.percent;
     }
-  } catch (err) { /* Zero not up yet; the slider keeps its default */ }
+  } catch (err) { /* sound card not up; the slider keeps its default */ }
 }
 
 document.getElementById("tankVol").addEventListener("input", (event) => {

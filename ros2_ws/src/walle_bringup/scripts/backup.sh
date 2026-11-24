@@ -14,7 +14,10 @@
 # Code, docs, sudoers, service files and the USB-link netplan are in the robot
 # repo already. RESTORE.md (from backup-RESTORE.md here) says how to put it all back.
 #
-#   backup.sh            run once (cron runs it daily at 03:30)
+#   backup.sh            run once
+#   backup.sh --if-due   only if the last good run is over 20 h old. Cron runs
+#                        this hourly: a fixed 03:30 run was missed for 10 days
+#                        while the robot was switched off at night to charge.
 #   BACKUP_DIR=... backup.sh    use another local clone
 
 set -euo pipefail
@@ -26,6 +29,11 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 export PATH="/usr/local/bin:/usr/bin:/bin:$PATH"
 
 log() { echo "$(date '+%F %T') backup: $*"; }
+
+STAMP="$HOME/.cache/walle-backup.last"      # touched after every good run
+if [ "${1:-}" = "--if-due" ] && [ -n "$(find "$STAMP" -mmin -1200 2>/dev/null)" ]; then
+    exit 0
+fi
 
 if [ ! -d "$DEST/.git" ]; then
     gh repo clone "$REPO" "$DEST"
@@ -73,8 +81,10 @@ fi
 git add -A
 if git diff --cached --quiet; then
     log "nothing changed"
+    touch "$STAMP"
     exit 0
 fi
 git commit --quiet -m "backup $(date '+%F %T')"
 git push --quiet -u origin HEAD
 log "pushed: $(git log -1 --format=%h) ($(du -sh --exclude=.git . | cut -f1) of files)"
+touch "$STAMP"

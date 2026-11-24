@@ -242,7 +242,7 @@ def api_map_download(name: str):
         "Content-Disposition": f'attachment; filename="walle-map-{name}.zip"'})
 
 
-# -- Audio (Pi Zero) --------------------------------------------------------------------
+# -- Audio (Codec Zero sound board on I2S) ------------------------------------------------
 @app.route("/api/audio/health")
 def audio_health():
     return jsonify(audio_link().health())

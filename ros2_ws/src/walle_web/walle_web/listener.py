@@ -1,8 +1,8 @@
 """
 "Hey WALL-E": voice commands through the robot's own microphone.
 
-The mic is the Codec Zero on the Pi Zero; audio.py already streams it here
-as 16 kHz mono. While Claude mode is on, this thread runs it through Vosk
+The mic is the Codec Zero sound board on the Pi 4's I2S pins; audio.py
+streams it here as 16 kHz mono. While Claude mode is on, this thread runs it through Vosk
 (offline speech recognition):
 
     waiting   a recogniser limited to the wake phrase listens for "hey wall-e"
@@ -10,8 +10,8 @@ as 16 kHz mono. While Claude mode is on, this thread runs it through Vosk
               and, at the pause that ends it, hands the text to Claude mode
 
 Nothing is heard while WALL-E is speaking (it would hear itself) or while
-Claude is still working on the last request. The Pi Zero's sleep only slows
-its CPU, so this works with the robot asleep too, and a command wakes it.
+Claude is still working on the last request. It keeps listening with the
+robot asleep, and a command wakes it.
 
 Vosk and its English model live in ~/.local/share/vosk (python/ is the
 unpacked wheel, models/ the model folders); voice.* in walle.yaml.
@@ -204,9 +204,10 @@ class WakeListener(threading.Thread):
     def _feed_command(self, chunk: bytes) -> None:
         # Vosk may call a short pause the end of a phrase: keep its pieces
         # and stop only when the speaker has really finished.
-        # All timing here is in AUDIO seconds received, not the clock: the
-        # Zero's stream arrives in bursts (0.6 s of sound in 1.9 s once), and
-        # clock time ran the window out on sound that hadn't arrived yet.
+        # All timing here is in AUDIO seconds received, not the clock: a
+        # stream can arrive in bursts (the old Pi Zero link once gave 0.6 s of
+        # sound in 1.9 s), and clock time ran the window out on sound that
+        # hadn't arrived yet.
         self._chunks += 1
         self._audio_bytes += len(chunk)
         self._recording.append(chunk)

@@ -6,7 +6,7 @@
   <description>
     Wall-E web console: serves the WALL-E 2.0 control pages and their
     /api over HTTP(S), translating every command into ROS topics, services
-    and parameters. Also the Pi Zero audio link, Wi-Fi fallback AP, the
+    and parameters. Also the speaker and mic (Codec Zero on I2S), Wi-Fi fallback AP, the
     legacy :8888 WebSocket protocol and rosbag2 mapping runs.
   </description>
   <maintainer email="adhossain@gmail.com">adhossain</maintainer>

@@ -26,9 +26,10 @@ The more detailed references are linked where they apply:
    │   + Adeept Robot HAT V3.1                                  │
    │       PCA9685 0x5F: rear motors, steering servo, pan/tilt  │
    │       MPU6050 0x68: IMU                                    │
-   │       buzzer, WS2812 LEDs, IR receiver                     │
+   │       buzzer (unused), WS2812 LEDs, IR receiver            │
+   │   + Codec Zero sound board on I2S: speaker + mic           │
    │   + camera (CSI), heatsink fan (GPIO26)                    │
-   │   USB: RPLIDAR C1, Pi Zero (audio), ESP32 (flashing only)  │
+   │   USB: RPLIDAR C1, ESP32 (flashing only)                   │
    │   UART /dev/ttyS0 (GPIO14/15) ─────────────┐               │
    └────────────────────────────────────────────┼───────────────┘
                                                 │ 3 wires, 115200 baud
@@ -39,8 +40,6 @@ The more detailed references are linked where they apply:
    │   I2C bus 2: front + rear VL53L1X, HuskyLens               │
    │   GPIO: both wheel encoders                                │
    └────────────────────────────────────────────────────────────┘
-
-   Pi Zero W (USB gadget, 192.168.7.2): Codec Zero speaker + mic
 ```
 
 Why the ESP32: the encoders produce thousands of edges a second, and the cliff
@@ -69,7 +68,7 @@ lidar, IMU and all the decision-making.
 | SH1106 OLED 128×64 | status screen, mounted upside down |
 | RPLIDAR C1 | USB (CP2102N chip) |
 | Pi camera (OV5647, wide IR lens) | CSI |
-| Pi Zero W + Raspberry Pi Codec Zero | speaker and mic, on the Pi 4's USB |
+| Raspberry Pi Codec Zero (DA7212) | speaker and mic, wired to the Pi 4's I2S pins (section 7) |
 | 5 V fan + NPN transistor | Pi heatsink, switched by GPIO26 |
 
 ## 3. Wiring
@@ -78,17 +77,17 @@ lidar, IMU and all the decision-making.
 
 | Pi / HAT | Goes to |
 |---|---|
-| I2C (GPIO2/3) | the HAT's own PCA9685 (0x5F) and MPU6050 (0x68). Nothing else. |
+| I2C (GPIO2/3) | the HAT's own PCA9685 (0x5F) and MPU6050 (0x68), and the Codec Zero's DA7212 (0x1A). |
 | PCA9685 channels 8-15 | the HAT's motor driver: left motor = port 1 (M2), right = port 2 (M1) |
 | PCA9685 channel 3 | steering servo (the header printed "CH4": the silkscreen is offset by one) |
 | PCA9685 channels 2 / 4 | gimbal pan / tilt |
-| GPIO18 | buzzer (on the HAT) |
+| GPIO18, 19, 20, 21 | I2S to the Codec Zero (section 7). GPIO18 is also the HAT buzzer's pin: the buzzer stays soldered on but is never driven; beeps play on the speaker |
 | GPIO12 | IR receiver (HAT port) |
 | GPIO10 (SPI MOSI) | WS2812 LED strip (HAT port), 16 LEDs |
 | GPIO26 | heatsink fan, through an NPN switch (the kernel's gpio-fan overlay: on at 60 °C) |
 | GPIO14 / GPIO15 | the ESP32 link (the HAT's UART connector carries these directly) |
 | CSI | camera |
-| USB | RPLIDAR C1, Pi Zero (data port), ESP32 (only when flashing) |
+| USB | RPLIDAR C1, ESP32 (only when flashing) |
 
 ### 3.2 The ESP32 sensor board
 
@@ -163,7 +162,6 @@ wall-e/
 │   │   └── camera_ros/      camera driver (git submodule, patched at setup)
 │   ├── camera/setup_camera.sh   ROS 2 + libcamera install (run first)
 │   ├── patches/             the camera_ros patch
-│   ├── zero/                Pi Zero audio service sources
 │   └── docs/                this guide and the references
 └── oldfirmware/             the pre-ROS firmware, for reference
 ```
@@ -324,7 +322,7 @@ The script is safe to run again. It:
 4. adds your user to `dialout`, `video` and the other hardware groups
 5. installs `uhubctl`, the sleep-mode governor access, the `walle-power` sudo
    rule (power buttons, plus USB-A port power so the lidar stops while asleep)
-   and the Pi Zero USB network profile (`usb0` = 192.168.7.1)
+   and the sound board (`scripts/audio_setup.sh`, section 7)
 6. installs the **ESP32 toolchain** (`firmware/esp32/setup_toolchain.sh`)
 7. checks out and patches `camera_ros`, runs `rosdep`, builds the workspace
 8. creates the HTTPS certificate and installs and enables both services
@@ -397,45 +395,44 @@ Opening the USB port restarts the ESP32.
 
 After any bench sketch, flash `walle` again before running the robot.
 
-## 7. The Pi Zero audio box
+## 7. The sound board (Raspberry Pi Codec Zero)
 
-The Pi Zero W with a Raspberry Pi Codec Zero is the robot's speaker and mic.
-It's connected to the Pi 4 by USB (the Zero's data port) as a network gadget.
-Its sources are in `ros2_ws/zero/`.
+The Codec Zero (DA7212 codec, on-board mic, speaker connector) is wired to the
+Pi 4 with jumper wires, since the Robot HAT covers the header. (Until
+2026-11-24 it sat on a separate Pi Zero that served it over USB.)
 
-1. Write **Raspberry Pi OS Lite (32-bit, Trixie)**. Set the user, Wi-Fi and
-   SSH in Imager.
-2. `/boot/firmware/config.txt`, under `[all]`:
+| Codec Zero | Pi 4 pin | GPIO |
+|---|---|---|
+| 3V3 / GND | 1 / 6 | |
+| SDA / SCL | 3 / 5 | GPIO2 / GPIO3 (codec at 0x1A) |
+| BCLK | 12 | GPIO18 |
+| LRCLK (WS) | 35 | GPIO19 |
+| codec DOUT (mic data) | 38 | GPIO20 |
+| codec DIN (speaker data) | 40 | GPIO21 |
 
-   ```
-   dtoverlay=dwc2,dr_mode=peripheral
-   dtoverlay=rpi-codeczero
-   dtoverlay=disable-bt
-   ```
+The pins are fixed: the Pi 4's I2S only comes out on GPIO18-21. The HAT's
+buzzer shares GPIO18, so nothing may claim that pin as a GPIO: the `buzzer`
+node now plays its beeps on the speaker.
 
-   `/boot/firmware/cmdline.txt`, after `rootwait`:
-   `modules-load=dwc2,g_ether g_ether.host_addr=12:22:33:44:55:66 g_ether.dev_addr=12:22:33:44:55:77`
-3. A NetworkManager profile `usb-link` on `usb0`: static `192.168.7.2/24`, no
-   gateway.
-4. Copy and enable the services:
+`setup_pi.sh` runs `walle_bringup/scripts/audio_setup.sh`, which:
 
-   ```bash
-   sudo install -m 755 zero_audio.py /usr/local/bin/
-   sudo install -m 755 usb-link-watchdog /usr/local/bin/
-   sudo install -m 644 zero-audio.service usb-link-watchdog.service /etc/systemd/system/
-   sudo systemctl enable --now zero-audio usb-link-watchdog
-   ```
+1. builds and installs our overlay `walle_bringup/alsa/walle-codeczero.dts` and
+   adds `dtoverlay=walle-codeczero` to `/boot/firmware/config.txt` (reboot).
+   It makes the Pi the I2S clock master. The official `rpi-codeczero` makes
+   the codec the master, and that fails here ("I2S SYNC error"): the HAT's
+   buzzer on GPIO18 loads the codec's bit clock too much,
+2. installs `walle_bringup/alsa/asound.conf` as `/etc/asound.conf`: shared
+   devices `walle_out` (dmix) and `walle_in` (dsnoop), so speech, beeps and
+   the mic work from several programs at once,
+3. adds your user to the `audio` group (reboot),
+4. after the reboot (run it again): restores the on-board-mic + speaker mixer
+   preset from `walle_bringup/alsa/`, unmutes the speaker stage
+   (`Headphone`), sets the mic gain (`Mic 2 Volume` 7, `ADC HPF` on) and saves
+   it with `alsactl store`, so it comes back at every boot.
 
-   The mixer presets in `zero/presets/` are what the service restores
-   (on-board mic, speaker out).
-5. Make the root file system read-only, so a power cut can't corrupt the card:
-   `sudo raspi-config nonint enable_overlayfs` and `enable_bootro`, then
-   reboot. To change anything later, disable both, reboot, change, enable,
-   reboot.
-
-On the Pi 4, `walle.yaml` → `web.audio.zero_url: http://192.168.7.2:8081`.
-The watchdog reloads the USB gadget if the link stalls, which can happen when
-both boot together.
+Test: `aplay -D walle_out some.wav`, `arecord -D walle_in -f S16_LE -r 48000
+-c 2 -d 3 test.wav`. The speaker volume is the web console's slider (saved in
+`~/.walle/audio_volume`).
 
 ## 8. Calibration: once after building, again after moving a sensor
 

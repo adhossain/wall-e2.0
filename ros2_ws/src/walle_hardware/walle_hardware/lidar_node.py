@@ -22,7 +22,7 @@ the node also switches the Pi 4's USB-A port power off (uhubctl, via the
 walle-power sudoers rule) and back on at wake; the driver then finds the
 lidar again once it re-enumerates. The four USB-A ports are ganged: the
 ESP32's USB (flashing only -- it runs on the UART and HAT power) goes off
-too. Hub 3, the USB-C port of the Pi Zero audio link, is never touched.
+too. Hub 3 (the USB-C port) is never touched.
 
 The forward offset is NOT applied here. It is the yaw of the laser frame in
 the URDF (T-004), so every consumer gets it through TF.

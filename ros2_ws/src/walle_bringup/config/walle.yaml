@@ -225,7 +225,6 @@ lidar:
     # This C1 ignores "motor speed 0", so asleep the node cuts the Pi 4's
     # USB-A port power instead (uhubctl; needs the walle-power sudoers rule).
     # Ganged: the ESP32's USB goes off too -- it runs on UART + HAT power.
-    # The Pi Zero's USB-C link (hub 3) is not touched.
     usb_power_off: true
     usb_hubs: "2,1-1"
 
@@ -247,7 +246,10 @@ leds:
 
 buzzer:
   ros__parameters:
-    pin: 18
+    # Beeps play on the speaker now: the HAT buzzer's GPIO18 is the sound
+    # board's I2S bit clock, so the buzzer itself is never driven.
+    device: walle_out              # shared ALSA playback (/etc/asound.conf)
+    volume: 0.35                   # 0..1 of full scale, before the speaker volume
 
 ir_remote:
   ros__parameters:
@@ -310,7 +312,9 @@ web:
     tls_key: ~/.walle/certs/key.pem
     audio:
       enabled: true
-      zero_url: http://192.168.7.2:8081
+      card: Zero                   # the Codec Zero (DA7212) on I2S; mixer controls
+      speaker_device: walle_out    # shared ALSA devices from /etc/asound.conf
+      mic_device: walle_in
     ws_compat:
       enabled: true
       port: 8888

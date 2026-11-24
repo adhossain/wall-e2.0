@@ -1,47 +1,43 @@
 """
-Audio link to the Pi Zero.
+The robot's speaker and mic: the Raspberry Pi Codec Zero (DA7212) on the
+Pi 4's I2S pins (dtoverlay=walle-codeczero; set up by
+walle_bringup/scripts/audio_setup.sh).
 
-The Zero owns the DA7212 and will only speak 48 kHz stereo -- asking it for
-mono or 16 kHz fails outright at the ALSA level. Browsers want something
-smaller. So the Pi 4 sits in the middle and converts in both directions,
-which is the right place for it: the Zero is a single-core ARMv6 with
-nothing to spare and this box has four cores mostly idle.
+The codec only does 48 kHz stereo. Browsers, Vosk and Gemini want 16 kHz
+mono, so this converts in both directions:
 
-    mic:      Zero 48k stereo  ->  16k mono  ->  browser
-    speaker:  browser 16k mono ->  48k stereo ->  Zero
+    mic:      codec 48k stereo  ->  16k mono  ->  browser / voice listener
+    speaker:  browser 16k mono  ->  48k stereo ->  codec
 
 Conversion uses numpy rather than audioop, which was removed in Python 3.13.
 
-Nothing here touches audio hardware directly. If the Zero is unreachable the
-calls raise AudioUnavailable and the routes turn that into a 503, rather than
-the firmware hanging on a dead link.
+The devices are ALSA's shared walle_out (dmix) and walle_in (dsnoop) from
+/etc/asound.conf, so the buzzer node's beeps mix with speech and the voice
+listener and a browser can both hear the mic. Each mic stream is its own
+arecord; the speaker is one long-lived aplay fed through a pipe (a process
+per chunk was the multi-second lag on the old Pi Zero setup), closed after
+a few seconds of silence. If the card is missing, calls raise
+AudioUnavailable and the routes turn that into a 503.
 
-Speaker latency: the browser POSTs chunks fire-and-forget (no await), the
-Flask handler queues them and returns 204 immediately, and a background
-thread streams them to the Zero over a persistent HTTP connection. The Zero
-keeps a single aplay process alive and pipe-writes into it, so each chunk
-is a sub-millisecond buffer copy rather than a process spawn. End-to-end
-latency is under 200 ms.
+(Until 2026-11-24 this board sat on a Pi Zero that served it to the Pi 4
+over a USB network link; the Zero is gone.)
 """
 
 from __future__ import annotations
 
-import http.client
 import io
 import json
 import logging
 import queue
+import re
 import select
 import subprocess
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
 import wave
 from pathlib import Path
 from typing import Iterator
-from urllib.parse import urlparse
 
 import numpy as np
 
@@ -51,19 +47,31 @@ log = logging.getLogger(__name__)
 
 DECIMATION = 3          # 48000 / 16000
 SPEAKER_QUEUE_SIZE = 20
+SPEAKER_IDLE_S = 3.0    # close aplay after this much silence
+RAW = ["-t", "raw", "-f", "S16_LE", "-r", "48000", "-c", "2"]
+VOLUME_CONTROL = "Headphone"   # drives the board's PH2.0 speaker connector
+VOLUME_FILE = config.CONFIG_DIR / "audio_volume"
+DEFAULT_VOLUME = 100
 
 
 class AudioUnavailable(RuntimeError):
-    """The Zero did not answer, or answered with something unusable."""
+    """The sound card is missing, or ALSA refused."""
 
 
-def _url(path: str) -> str:
-    return f"{config.AUDIO_ZERO_URL.rstrip('/')}{path}"
+def card_present() -> bool:
+    try:
+        cards = Path("/proc/asound/cards").read_text()
+    except OSError:
+        return False
+    return re.search(rf"\[{re.escape(config.AUDIO_CARD)}\s*\]", cards) is not None
 
 
-def _host_port() -> tuple[str, int]:
-    parsed = urlparse(config.AUDIO_ZERO_URL)
-    return parsed.hostname or "192.168.7.2", parsed.port or 8081
+def _amixer(*args: str) -> str:
+    done = subprocess.run(["amixer", "-c", config.AUDIO_CARD, *args],
+                          capture_output=True, text=True, timeout=5)
+    if done.returncode != 0:
+        raise AudioUnavailable(f"amixer: {done.stderr.strip()[:200]}")
+    return done.stdout
 
 
 # ---------------------------------------------------------------------------
@@ -89,7 +97,7 @@ def to_browser(raw: bytes) -> bytes:
     return decimated.astype("<i2").tobytes()
 
 
-def to_zero(raw: bytes) -> bytes:
+def to_speaker(raw: bytes) -> bytes:
     """16 kHz mono S16LE -> 48 kHz stereo S16LE.
 
     Zero-order hold, i.e. each sample repeated three times. It puts imaging
@@ -162,56 +170,74 @@ class AudioLink:
         self._listeners = 0
         self._speaker_q: queue.Queue | None = None
         self._speaker_thread: threading.Thread | None = None
+        self._speaker_proc: subprocess.Popen | None = None
         self._voices: dict[str, PiperVoice] = {}
+        self._volume_applied = False
+
+    def _check(self) -> None:
+        if not config.AUDIO_ENABLED:
+            raise AudioUnavailable("audio disabled in config")
+        if not card_present():
+            raise AudioUnavailable(f"sound card '{config.AUDIO_CARD}' not found "
+                                   "(dtoverlay=walle-codeczero; I2S wiring)")
+        if not self._volume_applied:          # the saved volume, once per start
+            self._volume_applied = True
+            try:
+                self.set_volume(self._saved_volume(), save=False)
+            except AudioUnavailable as exc:
+                log.warning("could not set the speaker volume: %s", exc)
 
     # -- health ------------------------------------------------------------
     def health(self) -> dict:
-        if not config.AUDIO_ENABLED:
-            return {"available": False, "reason": "disabled in config"}
         try:
-            with urllib.request.urlopen(_url("/health"), timeout=2.0) as response:
-                payload = json.loads(response.read().decode())
-        except urllib.error.URLError as exc:
-            return {"available": False, "reason": f"zero unreachable: {exc.reason}"}
-        except Exception as exc:
+            self._check()
+            volume = self.volume()["percent"]
+        except AudioUnavailable as exc:
             return {"available": False, "reason": str(exc)}
-        payload["available"] = True
-        payload["browser_rate"] = config.AUDIO_BROWSER_RATE
-        payload["mic_clients"] = self._listeners
-        return payload
+        return {"available": True, "reason": f"Codec Zero, speaker {volume}%",
+                "card": config.AUDIO_CARD, "volume": volume,
+                "browser_rate": config.AUDIO_BROWSER_RATE, "mic_clients": self._listeners}
 
     # -- volume ------------------------------------------------------------
+    @staticmethod
+    def _saved_volume() -> int:
+        try:
+            return max(0, min(100, int(VOLUME_FILE.read_text().strip())))
+        except (OSError, ValueError):
+            return DEFAULT_VOLUME
+
     def volume(self) -> dict:
         """Current speaker volume, as a percentage."""
-        return self._volume_call("GET")
-
-    def set_volume(self, percent: int) -> dict:
-        return self._volume_call("POST", {"percent": max(0, min(100, int(percent)))})
-
-    def _volume_call(self, method: str, payload: dict | None = None) -> dict:
         if not config.AUDIO_ENABLED:
             raise AudioUnavailable("audio disabled in config")
-        data = json.dumps(payload).encode() if payload is not None else None
-        request = urllib.request.Request(
-            _url("/volume"), data=data, method=method,
-            headers={"Content-Type": "application/json"} if data else {},
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=3.0) as response:
-                return json.loads(response.read().decode())
-        except urllib.error.URLError as exc:
-            raise AudioUnavailable(f"zero unreachable: {exc.reason}") from exc
+        match = re.search(r"\[(\d+)%\]", _amixer("sget", VOLUME_CONTROL))
+        return {"percent": int(match.group(1)) if match else self._saved_volume()}
+
+    def set_volume(self, percent: int, save: bool = True) -> dict:
+        if not config.AUDIO_ENABLED:
+            raise AudioUnavailable("audio disabled in config")
+        percent = max(0, min(100, int(percent)))
+        _amixer("-q", "sset", VOLUME_CONTROL, f"{percent}%", "unmute")
+        if save:
+            try:
+                VOLUME_FILE.parent.mkdir(parents=True, exist_ok=True)
+                VOLUME_FILE.write_text(f"{percent}\n")
+            except OSError as exc:
+                log.warning("could not save the volume: %s", exc)
+        return {"percent": percent}
 
     # -- mic ---------------------------------------------------------------
     def mic_chunks(self) -> Iterator[bytes]:
         """Yield 16 kHz mono PCM until the caller stops consuming."""
-        if not config.AUDIO_ENABLED:
-            raise AudioUnavailable("audio disabled in config")
+        self._check()
         try:
-            stream = urllib.request.urlopen(_url("/mic"), timeout=5.0)
-        except urllib.error.URLError as exc:
-            raise AudioUnavailable(f"zero unreachable: {exc.reason}") from exc
+            proc = subprocess.Popen(["arecord", "-q", "-D", config.AUDIO_MIC_DEVICE, *RAW, "-"],
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except OSError as exc:
+            raise AudioUnavailable(f"arecord: {exc}") from exc
+        return self._mic_reader(proc)
 
+    def _mic_reader(self, proc: subprocess.Popen) -> Iterator[bytes]:
         with self._lock:
             self._listeners += 1
         log.info("mic stream opened (%d listener(s))", self._listeners)
@@ -219,31 +245,32 @@ class AudioLink:
         read_size = config.AUDIO_CHUNK * 2 * DECIMATION
         try:
             while True:
-                raw = stream.read(read_size)
+                raw = proc.stdout.read(read_size)
                 if not raw:
+                    err = proc.stderr.read().decode(errors="replace").strip() if proc.poll() else ""
+                    if err:
+                        log.warning("mic stream ended: %s", err[:200])
                     break
                 converted = to_browser(raw)
                 if converted:
                     yield converted
-        except (BrokenPipeError, ConnectionResetError, GeneratorExit):
+        except (BrokenPipeError, GeneratorExit):
             pass
         except Exception as exc:
             log.warning("mic stream failed: %s", exc)
         finally:
-            try:
-                stream.close()
-            except Exception:
-                pass
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
             with self._lock:
                 self._listeners -= 1
             log.info("mic stream closed (%d listener(s))", self._listeners)
 
     # -- speaker -----------------------------------------------------------
     def play(self, pcm_16k_mono: bytes) -> None:
-        """Queue converted audio for the background sender. Returns instantly."""
-        if not config.AUDIO_ENABLED:
-            raise AudioUnavailable("audio disabled in config")
-        payload = to_zero(pcm_16k_mono)
+        """Queue converted audio for the background player. Returns instantly."""
+        self._check()
+        payload = to_speaker(pcm_16k_mono)
         if not payload:
             return
         self._ensure_speaker()
@@ -261,48 +288,37 @@ class AudioLink:
                 self._speaker_thread.start()
 
     def _speaker_loop(self) -> None:
-        conn: http.client.HTTPConnection | None = None
-        host, port = _host_port()
-        stats = {"n": 0, "post_max": 0.0, "wait_max": 0.0, "post_sum": 0.0}
+        """One aplay for a run of chunks; it exits after SPEAKER_IDLE_S of
+        silence so the card is not held open (and hissing) all day."""
+        proc: subprocess.Popen | None = None
         while True:
-            waited = time.monotonic()
             try:
-                data = self._speaker_q.get(timeout=3.0)
+                data = self._speaker_q.get(timeout=SPEAKER_IDLE_S)
             except queue.Empty:
-                if stats["n"]:
-                    log.info("speaker: %d chunks, posts %.2f s total (max %.2f s), longest wait for a chunk %.2f s",
-                             stats["n"], stats["post_sum"], stats["post_max"], stats["wait_max"])
                 break
-            got = time.monotonic()
-            if stats["n"]:
-                stats["wait_max"] = max(stats["wait_max"], got - waited)
-            stats["n"] += 1
             for attempt in range(2):
                 try:
-                    if conn is None:
-                        conn = http.client.HTTPConnection(host, port, timeout=5.0)
-                    conn.request("POST", "/speaker", body=data,
-                                 headers={"Content-Type": "application/octet-stream"})
-                    resp = conn.getresponse()
-                    resp.read()
-                    took = time.monotonic() - got
-                    stats["post_sum"] += took
-                    stats["post_max"] = max(stats["post_max"], took)
+                    if proc is None or proc.poll() is not None:
+                        proc = subprocess.Popen(
+                            ["aplay", "-q", "-D", config.AUDIO_SPEAKER_DEVICE, *RAW, "-"],
+                            stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                        self._speaker_proc = proc
+                    proc.stdin.write(data)
+                    proc.stdin.flush()
                     break
-                except (OSError, http.client.HTTPException):
-                    if conn:
-                        try:
-                            conn.close()
-                        except OSError:
-                            pass
-                        conn = None
-                    if attempt > 0:
-                        log.warning("speaker: zero unreachable, dropping chunk")
-        if conn:
+                except (OSError, ValueError) as exc:
+                    if proc and proc.poll() is None:
+                        proc.kill()
+                    proc = None
+                    if attempt:
+                        log.warning("speaker: aplay failed (%s), dropping chunk", exc)
+        if proc:
             try:
-                conn.close()
-            except OSError:
-                pass
+                proc.stdin.close()               # let it finish what it has
+                proc.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                proc.kill()
+        self._speaker_proc = None
 
     # -- speech ------------------------------------------------------------
     ESPEAK_VOICES = {"en": "en-us", "bn": "bn"}
@@ -334,10 +350,7 @@ class AudioLink:
         target = config.AUDIO_BROWSER_RATE
         positions = np.arange(0, len(samples), rate / target)
         pcm = np.interp(positions, np.arange(len(samples)), samples).astype("<i2").tobytes()
-        made = time.monotonic()
-        self.wake_zero()
-        log.info("speak: %.1f s of speech, wake_zero took %.2f s", len(pcm) / 2 / target,
-                 time.monotonic() - made)
+        log.info("speak: %.1f s of speech", len(pcm) / 2 / target)
         step = int(target * self.SPEECH_CHUNK_S) * 2
         started = time.monotonic()
         for i, offset in enumerate(range(0, len(pcm), step)):
@@ -389,6 +402,7 @@ class AudioLink:
             return wav.getframerate(), np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2")
 
     def stop_speaker(self) -> None:
+        """Drop queued speech and cut what is playing."""
         q = self._speaker_q
         if q:
             while not q.empty():
@@ -396,35 +410,9 @@ class AudioLink:
                     q.get_nowait()
                 except queue.Empty:
                     break
-
-    # -- zero power management ---------------------------------------------
-    def sleep_zero(self) -> None:
-        self.stop_speaker()
-        try:
-            self._power_call("sleep")
-            log.info("zero entering sleep")
-        except AudioUnavailable:
-            log.debug("zero unreachable for sleep, may already be off")
-
-    def wake_zero(self) -> None:
-        try:
-            self._power_call("awake")
-            log.info("zero waking up")
-        except AudioUnavailable:
-            log.debug("zero unreachable for wake")
-
-    def _power_call(self, mode: str) -> dict:
-        if not config.AUDIO_ENABLED:
-            return {}
-        data = json.dumps({"mode": mode}).encode()
-        request = urllib.request.Request(
-            _url("/power"), data=data, method="POST",
-            headers={"Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(request, timeout=3.0) as response:
-                return json.loads(response.read().decode())
-        except urllib.error.URLError as exc:
-            raise AudioUnavailable(f"zero unreachable: {exc.reason}") from exc
+        proc = self._speaker_proc
+        if proc and proc.poll() is None:
+            proc.kill()
 
 
 _link: AudioLink | None = None

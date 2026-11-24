@@ -1,7 +1,7 @@
 # WALL-E SD card backup
 
 Private. Written by `ros2_ws/src/walle_bringup/scripts/backup.sh` in the
-robot repo (adhossain/wall-e2.0), daily at 03:30 from the Pi's crontab.
+robot repo (adhossain/wall-e2.0), about once a day from the Pi's crontab (checked hourly, runs when the last good backup is over 20 h old).
 
 | Folder | What | Goes back to |
 |---|---|---|
@@ -41,4 +41,5 @@ Wi-Fi password, pasted images.
    from it).
 7. Reboot, then check the calibration in the web console's Settings tab.
 
-The Pi Zero (audio) has its own SD card and is not covered here.
+The sound board's setup is not backed up: re-run
+`ros2_ws/src/walle_bringup/scripts/audio_setup.sh` (twice, with a reboot between).

@@ -10,7 +10,7 @@ positional). This README assumes you have.
 
 ## Setup
 
-**Fresh Pi, ESP32 and Pi Zero, start to finish: [docs/INSTALL.md](docs/INSTALL.md)**
+**Fresh Pi and ESP32, start to finish: [docs/INSTALL.md](docs/INSTALL.md)**
 (parts, wiring, install, flashing, calibration, troubleshooting). In short:
 
 ```bash
@@ -216,7 +216,7 @@ speaker 12 for Bangla (`web.tts.*`; espeak-ng is the fallback). The old
 they are removed from its `.onnx.json` (original kept as `.orig`).
 
 **"Hey WALL-E".** While Claude mode is on, `walle_web/listener.py` listens
-on the robot's own mic (the Codec Zero on the Pi Zero) with Vosk
+on the robot's own mic (the Codec Zero sound board on the Pi 4's I2S pins) with Vosk
 (`~/.local/share/vosk`, English small model). Say "Hey WALL-E", wait for
 the beep, then say the request; the pause at the end sends it to Claude.
 It is deaf while WALL-E talks or works. Vosk only catches the wake phrase:
@@ -274,8 +274,7 @@ Restart after each saved value: `sudo systemctl restart walle`.
 ## Known gaps
 
 - **Wi-Fi fallback AP** needs NetworkManager (`nmcli`). Ubuntu server uses
-  netplan/networkd, so the panel reports it unavailable. The Pi Zero
-  `usb-link` profile was converted to netplan (`netplan/60-usb-link.yaml`).
+  netplan/networkd, so the panel reports it unavailable.
 - **Heading hold** is ported but OFF: at 50 Hz one PCA9685 step is coarser
   than the drift it would correct (doc §2). Fix the alignment first (T-093p).
 - **Not yet run against the hardware.** Every node has been launched on this

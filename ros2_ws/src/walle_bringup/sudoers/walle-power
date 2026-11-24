@@ -2,7 +2,7 @@
 # off the Pi, and the lidar node switch the USB-A ports off while the robot
 # sleeps (the RPLIDAR C1's motor ignores "speed 0") -- these commands only.
 # Hub 2 + 1-1 are the Pi 4's VL805 ports (ganged, all four together); hub 3,
-# the USB-C port the Pi Zero audio link uses, is deliberately not listed.
+# the USB-C port, is deliberately not listed.
 # Installed by scripts/setup_pi.sh.
 adnan ALL=(root) NOPASSWD: /usr/bin/systemctl --no-block restart walle.service, /usr/bin/systemctl reboot, /usr/bin/systemctl poweroff
 adnan ALL=(root) NOPASSWD: /usr/sbin/uhubctl -l 1-1 -a off, /usr/sbin/uhubctl -l 1-1 -a on, /usr/sbin/uhubctl -l 2 -a off, /usr/sbin/uhubctl -l 2 -a on

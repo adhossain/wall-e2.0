@@ -6,6 +6,7 @@
 #   esp.sh build  [sketch]    compile (default sketch: test)
 #   esp.sh flash  [sketch]    compile and write to the ESP32
 #   esp.sh monitor            show the ESP32's serial output (Ctrl-C to quit)
+#   esp.sh watch            live I2C device status for wiggling wires (needs the i2cwatch sketch)
 #   esp.sh enc                live encoder counts on one line (needs the diag sketch)
 #   esp.sh power              live INA219 / ACS712 / pack voltage on one line (walle firmware)
 #   esp.sh reset              restart the ESP32 into its firmware (not the bootloader)
@@ -105,6 +106,10 @@ case "${1:-}" in
     monitor)
         port="$(pick_port)"
         exec flock -n "$port" "$CLI" monitor -p "$port" --config "baudrate=$BAUD"
+        ;;
+    watch)
+        port="$(pick_port)"
+        exec python3 "$HERE/i2cwatch.py" "$port"
         ;;
     enc)
         port="$(pick_port)"
