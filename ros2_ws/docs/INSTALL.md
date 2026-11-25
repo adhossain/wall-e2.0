@@ -430,6 +430,10 @@ beeps on the speaker. Nothing else may claim GPIO18 as a GPIO.
    (`Headphone`), sets the mic gain (`Mic 2 Volume` 7, `ADC HPF` on) and saves
    it with `alsactl store`, so it comes back at every boot.
 
+At boot, `walle-audio-check.service` (also installed by `audio_setup.sh`)
+checks that the card came up with its DMA buffer and rebuilds it if not: a
+start-up race once left it refusing every open with "Invalid argument".
+
 Test: `aplay -D walle_out some.wav`, `arecord -D walle_in -f S16_LE -r 48000
 -c 2 -d 3 test.wav`. The speaker volume is the web console's slider (saved in
 `~/.walle/audio_volume`).

@@ -1,0 +1,16 @@
+# Reference copy. scripts/audio_setup.sh installs it at
+# /etc/systemd/system/walle-audio-check.service with the path filled in.
+# Rebuilds the Codec Zero sound card if it came up without its DMA buffer
+# (a boot race; see scripts/audio_check.sh).
+[Unit]
+Description=Wall-E sound card check (Codec Zero)
+After=sound.target alsa-restore.service
+Before=walle.service
+
+[Service]
+Type=oneshot
+ExecStart=@BRINGUP@/scripts/audio_check.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

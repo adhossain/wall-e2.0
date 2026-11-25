@@ -8,7 +8,9 @@
 #      see the .dts) in /boot/firmware/config.txt                (reboot after)
 #   2. /etc/asound.conf: shared speaker/mic devices walle_out / walle_in
 #   3. the user joins the "audio" group                         (reboot after)
-#   4. mixer: onboard mic + speaker preset, mic gain, saved with alsactl so
+#   4. walle-audio-check.service: at boot, rebuilds the card if it came up
+#      without its DMA buffer (a start-up race seen 2026-11-26)
+#   5. mixer: onboard mic + speaker preset, mic gain, saved with alsactl so
 #      alsa-restore.service puts it back at every boot (needs the card, so
 #      run again after the reboot if step 1 was new)
 #
@@ -40,6 +42,13 @@ fi
 
 sudo install -m 644 "$ALSA/asound.conf" /etc/asound.conf
 echo "installed /etc/asound.conf"
+
+# Boot check: rebuilds the card if it came up without its DMA buffer.
+sed "s|@BRINGUP@|$HERE|g" "$HERE/systemd/walle-audio-check.service" \
+    | sudo tee /etc/systemd/system/walle-audio-check.service >/dev/null
+sudo systemctl daemon-reload
+sudo systemctl enable walle-audio-check.service >/dev/null 2>&1
+echo "installed walle-audio-check.service (boot check of the sound card)"
 
 if ! id -nG "$USER_NAME" | grep -qw audio; then
     sudo usermod -aG audio "$USER_NAME"
