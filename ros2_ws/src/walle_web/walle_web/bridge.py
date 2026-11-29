@@ -842,6 +842,8 @@ class Bridge(SkillsMixin, Node):
                 return self.speak(data.get("text", ""), str(data.get("language", "en")))
             if title == "claudeWho":
                 return self.who_is_there()
+            if title == "claudeFindPeople":
+                return self.find_people(bool(data.get("identify", True)))
             if title == "claudeHuskyMode":
                 return self.husky_mode(data.get("mode", ""))
             if title == "claudeLearn":
@@ -971,6 +973,15 @@ class Bridge(SkillsMixin, Node):
         cliff = power.get("cliff", {})
         steering = base.get("steering", {})
         devices = esp.get("devices") or {}
+        raw = esp.get("raw") or {}
+
+        def rawtxt(values) -> str:
+            """'; raw a 1, b 2' -- the sensor's own numbers, for diagnosis."""
+            if not values:
+                return ""
+            if isinstance(values, dict):
+                values = ", ".join(f"{k} {v}" for k, v in values.items())
+            return f"  [raw: {values}]"
         esp_missing = ("not found by the ESP32" if esp.get("link_up")
                        else "ESP32 board not connected" if esp else "esp32 node not running")
         items = [
@@ -985,31 +996,44 @@ class Bridge(SkillsMixin, Node):
                  if esp.get("link_up") else (esp.get("error") or "no frames from the board")
                  if esp else "esp32 node not running"),
             item("ADC (ADS1115 on ESP32)", devices.get("ads"),
-                 "found" if devices.get("ads") else esp_missing),
+                 ("found" + rawtxt({k: f"{v} mV" for k, v in (raw.get("ads1115_mV") or {}).items()}))
+                 if devices.get("ads") else esp_missing),
             item("Battery voltage", battery.get("present"),
                  (f"{battery.get('voltage')} V ({battery.get('percent')}%"
                   + (f", {battery['rest_v']} V at rest" if battery.get("rest_v") else "")
                   + (", full" if battery.get("full") else "")
                   + (f", {battery['ah_since_full']:.2f} Ah used since full"
                      if battery.get("ah_since_full") else "") + ")")
+                 + (f" from {battery.get('voltage_source')}" if battery.get("voltage_source") else "")
                  if battery.get("present")
                  else "no reading" if battery else "power node not running"),
-            item("Load current (ACS712)", battery.get("load_a") is not None
-                 or (battery.get("current_line") == "battery" and battery.get("current_a") is not None),
-                 (f"robot draws {battery.get('load_a')} A" if battery.get("load_a") is not None
-                  else f"pack {battery.get('current_a')} A" if battery.get("current_a") is not None
-                  else "no reading")),
-            item("Charger current (INA219)", devices.get("ina219") and battery.get("charger_a") is not None,
-                 (f"{battery.get('charger_a')} A in, {battery.get('charger_v')} V, "
+            item("Battery current (INA219, R005)", devices.get("ina219_battery")
+                 and battery.get("battery_ina219") is not None,
+                 ((lambda b: f"{b['current_a']:+.3f} A ("
+                   + ("charging" if b["current_a"] > 0.02 else "robot drawing" if b["current_a"] < -0.02
+                      else "idle") + f"), {b['voltage']} V, {abs(b['current_a'] * b['voltage']):.1f} W")
+                  (battery["battery_ina219"]) if battery.get("battery_ina219")
+                  else esp_missing if not devices.get("ina219_battery") else "no reading")
+                 + rawtxt(raw.get("battery_ina219"))),
+            item("Battery gauge (LTC2944)", True,
+                 "fitted" if devices.get("ltc2944") else
+                 "not fitted -- the battery INA219 stands in (no counting while the robot is off)"),
+            item("Charger current (INA219, USB-C)", devices.get("ina219") and battery.get("charger_a") is not None,
+                 ((f"{battery.get('charger_a')} A in, {battery.get('charger_v')} V, "
                   + {True: "charging", False: "not charging"}.get(battery.get("charging"), "unknown")
                   + (f"; battery net {battery.get('current_a'):+} A"
                      if battery.get("current_a") is not None else ""))
                  if battery.get("charger_a") is not None else esp_missing if not devices.get("ina219")
-                 else "no reading"),
+                 else "no reading") + rawtxt(raw.get("charger_ina219"))),
+            item("Chargers (dividers on A0 / A3)", battery.get("chargers") is not None,
+                 (lambda c: (("plugged in: " + ", ".join(c["plugged"])) if c.get("plugged") else "none plugged in")
+                  + f"; DC jack {c.get('dc_jack_v')} V, USB-C {c.get('usb_c_v')} V")(battery["chargers"])
+                 if battery.get("chargers") is not None else "power node not running"),
             item("Wheel encoders", enc.get("available"),
                  "; ".join(f"{k}: {v}" for k, v in (enc.get("blocked") or {}).items())
                  or (f"L {enc['counts']['left']}  R {enc['counts']['right']} counts"
-                     if enc.get("counts") else "base node not running")),
+                     if enc.get("counts") else "base node not running")
+                 + rawtxt(raw.get("encoders_counts"))),
             item("Steering servo", bool(steering) and pwm.get("available"),
                  f"channel {steering.get('channel')}, "
                  f"{base.get('motors', {}).get('steer_deg', 0):.0f} deg" if steering
@@ -1017,8 +1041,17 @@ class Bridge(SkillsMixin, Node):
             item("Cliff sensor", (not cliff.get("enabled", True)) or cliff.get("healthy")
                  or cliff.get("fault") == "paused while asleep",
                  "disabled in config" if cliff.get("enabled") is False
-                 else (cliff.get("fault") or f"{cliff.get('voltage')} V") if cliff
-                 else "power node not running"),
+                 else ((cliff.get("fault") or f"{cliff.get('voltage')} V") if cliff
+                       else "power node not running")
+                 + rawtxt({"front": f"{(raw.get('cliffs_mV') or {}).get('front')} mV"})),
+            item("Rear cliff sensor", esp.get("cliff_rear_v") is not None,
+                 ((lambda r: f"{esp.get('cliff_rear_v')} V, "
+                   + (("DROP BEHIND" if r.get("detected") else f"floor (threshold {r.get('threshold')} V)")
+                      if r.get("calibrated") else "guard off until calibrated: cliff_cal --rear"))
+                  (power.get("cliff_rear") or {})
+                  if esp.get("cliff_rear_v") is not None else esp_missing if not devices.get("ads")
+                  else "no reading on A1")
+                 + rawtxt({"rear": f"{(raw.get('cliffs_mV') or {}).get('rear')} mV"})),
         ]
         tofs = esp.get("tof", {})
         for which, label in (("front", "Front ToF (VL53L1X)"), ("rear", "Rear ToF (VL53L1X)"),
@@ -1029,12 +1062,22 @@ class Bridge(SkillsMixin, Node):
             ok = found and (side.get("healthy") or side.get("fault", "").startswith("no echo"))
             detail = (esp_missing if not found else side.get("fault")
                       or f"{side.get('distance', 0):.0f} cm")
-            items.append(item(label, ok, detail))
+            items.append(item(label, ok, detail + rawtxt(raw.get(f"tof_{which}"))))
         husky = esp.get("huskylens") or {}
-        items.append(item("HuskyLens", devices.get("huskylens"),
-                          f"{husky.get('mode', '?')} mode, {husky.get('learned', 0)} learned, "
-                          f"{husky.get('seen', 0)} in view" if devices.get("huskylens")
-                          else esp_missing))
+        items.append(item("I2C mux (PCA9548A)", devices.get("mux"),
+                          "found (HuskyLens on channel 0)" if devices.get("mux") else esp_missing))
+        items.append(item("HuskyLens", devices.get("huskylens") or esp.get("husky_power") is False,
+                          ("switched off (robot asleep or turned off)" if esp.get("husky_power") is False
+                           else f"{husky.get('mode', '?')} mode, {husky.get('learned', 0)} learned, "
+                           f"{husky.get('seen', 0)} in view" if devices.get("huskylens")
+                           else esp_missing)))
+        radar = esp.get("radar") or {}
+        targets = radar.get("targets") or []
+        items.append(item("Human radar (LD2450)", devices.get("radar"),
+                          ((f"{len(targets)} people: " + ", ".join(
+                              f"{t['distance_m']} m at {t['bearing_deg']:+.0f}°" for t in targets))
+                           if targets else "nobody in range") + f"; {radar.get('frames')} frames"
+                          + rawtxt(raw.get("radar")) if devices.get("radar") else esp_missing))
         items += [
             item("Lidar", lidar.get("available"),
                  lidar.get("fault") or (f"{lidar.get('rate_hz')} Hz" if lidar
@@ -1094,7 +1137,15 @@ class Bridge(SkillsMixin, Node):
             "error": "" if status.get("available") else (status.get("fault")
                                                          or "lidar node not running"),
             "resyncs": status.get("resyncs", 0),
+            # human radar targets, robot frame (x ahead, y left); None = radar not reporting
+            "people": self._radar_for_map(),
         }
+
+    def _radar_for_map(self):
+        radar = self.node_status("esp32").get("radar") or {}
+        if radar.get("age_s") is None or radar["age_s"] > 2.0:
+            return None
+        return radar.get("targets") or []
 
     def frames(self):
         """Multipart JPEG chunks for the MJPEG stream."""

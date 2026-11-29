@@ -23,7 +23,7 @@ const int XSHUT_F = 4, XSHUT_R = 13;
 // ---- encoders: full quadrature decode on every edge of A and B
 struct Enc { int a, b; volatile int32_t count; volatile uint8_t state; volatile uint32_t bad; };
 // As wired (spin-tested 2026-11-07): left motor encoder on 25/26, right on 32/33; both count up going forward.
-Enc encL = {25, 26, 0, 0, 0}, encR = {32, 33, 0, 0, 0};
+Enc encL = {26, 25, 0, 0, 0}, encR = {32, 33, 0, 0, 0};
 const int L_SIGN = +1, R_SIGN = +1;
 // index = old state (2 bits) << 2 | new state; +1 / -1 / 0, 2 = impossible jump
 const int8_t QDEC[16] = {0, +1, -1, 2, -1, 0, 2, +1, +1, 2, 0, -1, 2, -1, +1, 0};
@@ -81,7 +81,7 @@ void setup() {
   pinMode(XSHUT_F, OUTPUT); digitalWrite(XSHUT_F, LOW);
   pinMode(XSHUT_R, OUTPUT); digitalWrite(XSHUT_R, LOW);
   Wire.begin(21, 22, 100000);
-  bus2.begin(16, 17, 100000);
+  bus2.begin(16, 27, 100000);
   encBegin(encL, isrL);
   encBegin(encR, isrR);
   delay(2000);   // HuskyLens boot

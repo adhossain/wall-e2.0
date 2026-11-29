@@ -45,7 +45,7 @@ base:
     track_m: 0.12                  # MEASURED 2026-10-27
     encoder:
       enabled: true
-      source: esp32                # counted by the ESP32 sensor board (left D25/D26, right D32/D33)
+      source: esp32                # counted by the ESP32 sensor board (left A=D26 B=D25 since the 2026-11-29 rewiring, right D32/D33)
       left_pins: [4, 7]            # source: gpio only (old Pi wiring)
       right_pins: [19, 13]
       left_invert: false
@@ -137,28 +137,37 @@ imu:
 
 power:
   ros__parameters:
-    # The ADS1115 is on the ESP32 sensor board now (A0 battery, A1 current,
-    # A2 cliff), read through the esp32 node. ads1115 = a chip on the Pi's I2C.
+    # The ADS1115 is on the ESP32 sensor board (fw 8: A0 DC jack divider,
+    # A1 rear cliff, A2 front cliff, A3 USB-C divider), read through the esp32
+    # node. ads1115 = a chip on the Pi's I2C.
     adc_type: esp32
     i2c_bus: 1
     address: 72                    # 0x48, local chips only
     battery:
-      source: ina219               # pack voltage from the INA219 (VIN- on BMS P+); adc = the divider below
+      # 5S2P pack since Nov 2026. Voltage AND net current from the battery INA219
+      # (R005 in the main battery wire, standing in for the blown LTC2944).
+      source: ina219_battery
       channel: 0
       divider_top: 30000.0         # "Voltage Sensor" module: 30k/7.5k (x5) on the raw pack
       divider_bottom: 7500.0
       calibration: 1.0             # REDO: compare with a meter at the terminals
-      cells: 2                     # 2S3P: two in series
-      internal_ohm: 0.15           # sag per amp (pack + BMS + wiring); refine from the battery log
+      cells: 5                     # 5S2P: five in series
+      internal_ohm: 0.10           # REDO: sag per amp on the new pack, from the battery log
       log_s: 60.0                  # ~/.walle/battery/YYYY-MM.csv, one line a minute
-      warn_v: 6.4
+      warn_v: 16.0                 # 3.2 V/cell under load
       poll_s: 2.0
+    charger:                       # dividers on the ESP32's ADS1115
+      jack_channel: 0
+      jack_ratio: 30.6             # DC jack (green BMS C+): 578k / 19.5k as built
+      usbc_channel: 3
+      usbc_ratio: 7.8              # USB-C input: 102k / 15k as built
+      plugged_v: 15.0
     cliff:
       enabled: true
       channel: 2
       threshold_v: 0.86            # REDO: depends on the beam path. walle_tools cliff_cal
       confirm_samples: 4
-      max_plausible_v: 1.70
+      max_plausible_v: 3.20        # REDO with cliff_cal: the new cliff sensors read 1.1-2.6 V on the floor
       noise_limit_fraction: 0.10
       # The cliff sensor runs off the 5 V buck converter, a steady 5 V whatever
       # the pack does, so a low battery can't corrupt it: the guard stays ON
@@ -167,8 +176,9 @@ power:
       min_battery_v: 6.00          # only used if low_battery_bypass is true
       restore_battery_v: 6.20
     current:
-      channel: 1                   # ACS712ELC-30A via 10k/10k: zero 1.25 V, 33 mV/A at the pin
-      line: load                   # ACS712 between battery and robot; charging comes from the INA219
+      enabled: false               # the ACS712 was removed (Nov 2026 upgrade): the battery INA219 measures
+      channel: 1
+      line: load
 
 # Sensor board link. Pi /dev/ttyS0 (GPIO14/15) <-> ESP32 D23/D14.
 esp32:
@@ -176,8 +186,20 @@ esp32:
     port: /dev/ttyS0
     baud: 115200
     ina219:
-      shunt_ohms: 0.1              # stock R100, in the charger line
-      offset_a: 0.0                # REDO: reading with the charger unplugged (~ -0.002)
+      shunt_ohms: 0.1              # stock R100, in the USB-C charger line (bus 2)
+      offset_a: -0.0023            # measured 2026-11-29 with the charger unplugged (raw -220..-250 uV)
+    battery:                       # battery INA219 (bus 1), stand-in for the LTC2944
+      shunt_ohms: 0.005            # R005 in the main battery wire
+      sign: 1.0                    # as wired: discharging reads negative = "out of the battery"
+      offset_a: 0.0                # REDO: reading with the robot switched off
+    radar:                         # HLK-LD2450, on the camera head (Nov 2026)
+      x_m: 0.10                    # REDO: the head's pan axis, ahead of base_link
+      yaw_deg: 0.0                 # extra mount angle relative to the cameras
+      max_m: 6.0
+      on_head: true                # live head pan/tilt applied from /joint_states
+      pan_offset_deg: 0.0          # head pan reading when it looks straight ahead
+      head_moving_dps: 25.0        # faster head turns: radar speeds reported as null
+    husky_off_when_asleep: true
     tof:
       max_m: 4.0                   # VL53L1X long mode
       field_of_view_deg: 27.0
@@ -379,5 +401,13 @@ husky_track:
     max_step_deg: 6.0
     deadband_px: 12.0
     pan_sign: 1.0               # flip to -1.0 if the head turns AWAY from the target
+    radar:                      # human radar on the head helps: which person, how far, lost face
+      enabled: true
+      match_deg: 10.0           # radar target within this of the face's bearing = that person
+      continuity_m: 0.6
+      tof_max_cm: 250.0         # head ToF trusted up to here when the target is centred
+      tof_agree_cm: 30.0        # further from the radar target than this: ToF hits something else
+      follow_lost: true         # face lost: turn the head toward the radar track
+      min_turn_deg: 3.0
     tilt_sign: 1.0
     pause_s: 2.0                # after a manual gimbal move

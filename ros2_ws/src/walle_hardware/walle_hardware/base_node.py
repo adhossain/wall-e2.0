@@ -145,6 +145,9 @@ DEFAULTS = {
     "status_hz": 5.0,
     # -- cliff guard
     "cliff.guard": True,
+    # Rear cliff (fw 8): refuses REVERSING on a confirmed drop behind. Fails open
+    # (an uncalibrated, silent or off-scale rear sensor blocks nothing).
+    "cliff.rear_guard": True,
     # The console's "disable all movement guards" switch: cliff, front/rear
     # ToF, lidar and stall all let commands through. Live only, never saved --
     # a restart always brings every guard back.
@@ -296,6 +299,7 @@ class BaseNode(Node):
 
         # -- sensor caches: (message, monotonic receipt time) ---------------
         self.cliff = None
+        self.cliff_rear = None
         self.ranges = {"front": None, "rear": None}
         self.scan = None
         self.imu = None
@@ -345,6 +349,7 @@ class BaseNode(Node):
         self.create_subscription(DriveCommand, "/cmd_drive", self._on_drive, 10)
         self.create_subscription(Twist, "/cmd_vel", self._on_twist, 10)
         self.create_subscription(CliffState, "/cliff/state", self._on_cliff, SENSOR)
+        self.create_subscription(CliffState, "/cliff/rear/state", self._on_cliff_rear, SENSOR)
         self.create_subscription(Range, "/range/front", lambda m: self._on_range("front", m), SENSOR)
         self.create_subscription(Range, "/range/rear", lambda m: self._on_range("rear", m), SENSOR)
         self.create_subscription(LaserScan, "/scan_filtered", self._on_scan, SENSOR)
@@ -534,6 +539,9 @@ class BaseNode(Node):
         self.preview_pulse = None
         self.drive()
 
+    def _on_cliff_rear(self, msg: CliffState) -> None:
+        self.cliff_rear = (msg, time.monotonic())
+
     def _on_cliff(self, msg: CliffState) -> None:
         self.cliff = (msg, time.monotonic())
         self._update_latch(msg)
@@ -586,7 +594,8 @@ class BaseNode(Node):
     def _guard(self, speed: float) -> str:
         """Why a command at this signed centreline speed is refused, or ''."""
         try:
-            return (self._cliff_blocks(speed) or self._collision_blocks(speed)
+            return (self._cliff_blocks(speed) or self._rear_cliff_blocks(speed)
+                    or self._collision_blocks(speed)
                     or self._stall_blocks(speed))
         except Exception as exc:
             # Fail open so a broken guard cannot immobilise the robot -- but
@@ -640,6 +649,15 @@ class BaseNode(Node):
             return (f"cliff latch held -- reverse {self.p.cliff_clear_reverse_m * 100:.0f} cm "
                     "or send cliffReset")
         return msg.fault or "cliff ahead"
+
+    def _rear_cliff_blocks(self, speed: float) -> str:
+        """Reverse only, and only on a confirmed drop behind from a calibrated sensor."""
+        if self.p.guards_off or not self.p.cliff_rear_guard or speed >= 0 or self.cliff_rear is None:
+            return ""
+        msg, at = self.cliff_rear
+        if time.monotonic() - at > self.p.cliff_stale_s or not msg.healthy:
+            return ""
+        return "cliff behind" if msg.detected or msg.below else ""
 
     def _cliff_blocks(self, speed: float) -> str:
         """Forward only: reversing is never blocked, it is the only way away

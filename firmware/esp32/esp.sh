@@ -6,7 +6,7 @@
 #   esp.sh build  [sketch]    compile (default sketch: test)
 #   esp.sh flash  [sketch]    compile and write to the ESP32
 #   esp.sh monitor            show the ESP32's serial output (Ctrl-C to quit)
-#   esp.sh watch            live I2C device status for wiggling wires (needs the i2cwatch sketch)
+#   esp.sh watch            live view of all ESP32 hardware: Pi UART link, I2C, encoders, ADS, INA219, radar; h = HuskyLens power (needs the i2cwatch sketch)
 #   esp.sh enc                live encoder counts on one line (needs the diag sketch)
 #   esp.sh power              live INA219 / ACS712 / pack voltage on one line (walle firmware)
 #   esp.sh reset              restart the ESP32 into its firmware (not the bootloader)

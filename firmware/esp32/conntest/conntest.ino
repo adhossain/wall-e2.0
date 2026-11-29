@@ -47,13 +47,13 @@ void scan(TwoWire &w, const char *name) {
 }
 
 bool muxSelect(uint8_t mask) {
-  Wire.beginTransmission(MUX); Wire.write(mask); return Wire.endTransmission() == 0;
+  bus2.beginTransmission(MUX); bus2.write(mask); return bus2.endTransmission() == 0;
 }
 
 int16_t inaReg(uint8_t reg, bool &ok) {
-  Wire.beginTransmission(INA); Wire.write(reg);
-  if (Wire.endTransmission() != 0 || Wire.requestFrom((int)INA, 2) != 2) { ok = false; return 0; }
-  ok = true; return (int16_t)((Wire.read() << 8) | Wire.read());
+  bus2.beginTransmission(INA); bus2.write(reg);
+  if (bus2.endTransmission() != 0 || bus2.requestFrom((int)INA, 2) != 2) { ok = false; return 0; }
+  ok = true; return (int16_t)((bus2.read() << 8) | bus2.read());
 }
 
 // ---- LD2450: AA FF 03 00 + 3 x 8 bytes + 55 CC (30 bytes) ----
@@ -90,7 +90,7 @@ void setup() {
   Serial.begin(115200);
   pinMode(HUSKY_PWR, OUTPUT); digitalWrite(HUSKY_PWR, LOW);
   Wire.begin(21, 22, 100000);
-  bus2.begin(16, 17, 100000);
+  bus2.begin(16, 27, 100000);
   adsOk = ads.begin(0x48, &Wire);
   if (adsOk) ads.setGain(GAIN_ONE);              // +-4.096 V
   radar.begin(256000, SERIAL_8N1, RADAR_RX, RADAR_TX);
@@ -100,7 +100,7 @@ void setup() {
   muxSelect(0x00);
   scan(Wire, "bus1 (21/22)");
   Serial.printf("  mux ch0 with HuskyLens off: %s\n",
-                muxSelect(0x01) ? (present(Wire, HUSKY) ? "HuskyLens answers (switch NOT cutting power?)" : "silent (good)") : "mux not answering");
+                muxSelect(0x01) ? (present(bus2, HUSKY) ? "HuskyLens answers (switch NOT cutting power?)" : "silent (good)") : "mux not answering");
   muxSelect(0x00);
   Serial.println("# step 2: HuskyLens power ON (GPIO18 high), waiting 3 s to boot");
   digitalWrite(HUSKY_PWR, HIGH);
@@ -115,9 +115,9 @@ void loop() {
   Serial.printf("\n=== report at %lu s ===\n", millis() / 1000);
   muxSelect(0x00);
   scan(Wire, "bus1 (21/22)");
-  scan(bus2, "bus2 (16/17)");
+  scan(bus2, "bus2 (16/27)");
   if (muxSelect(0x01)) {
-    Serial.printf("  mux ch0 (HuskyLens on): %s\n", present(Wire, HUSKY) ? "0x32 HuskyLens OK" : "no HuskyLens");
+    Serial.printf("  mux ch0 (HuskyLens on): %s\n", present(bus2, HUSKY) ? "0x32 HuskyLens OK" : "no HuskyLens");
     muxSelect(0x00);
   } else {
     Serial.println("  mux (0x70) not answering");
@@ -134,7 +134,7 @@ void loop() {
   int16_t shunt = inaReg(0x01, ok1), bus = inaReg(0x02, ok2);
   if (ok1 && ok2)
     Serial.printf("  INA219: bus %.2f V, shunt %.2f mV -> %.3f A (0.1 ohm)\n",
-                  ((bus >> 3) * 4) / 1000.0f, shunt * 0.01f, shunt * 0.01f / 100.0f);
+                  (((uint16_t)bus >> 3) * 4) / 1000.0f, shunt * 0.01f, shunt * 0.01f / 100.0f);
   else
     Serial.println("  INA219 not answering at 0x40");
   Serial.printf("  radar: %lu bytes, %lu frames", rbytes, frames);

@@ -4,7 +4,7 @@
 <title>Tank lidar</title>
 <style>
 :root{--bg:#0f1115;--panel:#171a21;--line:#2a2f3a;--text:#e6e8ec;--muted:#8b93a3;
---pt:#4cc9f0;--near:#f25f5c;--own:#f5a524;--blind:#f25f5c;--ring:#262b36;--robot:#9aa3b2}
+--pt:#4cc9f0;--near:#f25f5c;--own:#f5a524;--blind:#f25f5c;--ring:#262b36;--robot:#9aa3b2;--person:#c77dff}
 *{box-sizing:border-box}html,body{margin:0;background:var(--bg);color:var(--text);
 font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
 .wrap{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:16px;padding:16px;max-width:1400px;margin:0 auto}
@@ -32,6 +32,7 @@ border-radius:8px;padding:6px 10px;font:inherit}button{cursor:pointer}button:hov
       <span>Rotation rate</span><span id="hz">–</span>
       <span>Points per rotation</span><span id="np">–</span>
       <span>Nearest obstacle</span><span id="near">–</span>
+      <span>People (radar)</span><span id="ppl">–</span>
       <span>Own-robot points</span><span id="own">–</span>
       <span>Rotations seen</span><span id="cnt">–</span>
     </div></div>
@@ -50,6 +51,7 @@ border-radius:8px;padding:6px 10px;font:inherit}button{cursor:pointer}button:hov
     <div class="card legend"><h2>Key</h2>
       <div><span class="dot" style="background:var(--pt)"></span>Return</div>
       <div><span class="dot" style="background:var(--near)"></span>Nearest obstacle</div>
+      <div><span class="dot" style="background:var(--person)"></span>Person (human radar)</div>
       <div><span class="dot" style="background:var(--own)"></span><span id="ownlbl">Robot's own parts</span></div>
       <div><span class="bar" style="background:var(--blind)"></span>Blind sector</div>
     </div>
@@ -110,6 +112,16 @@ function draw(){
   ctx.beginPath();ctx.moveTo(cx,cy-fl/2-8*d);ctx.lineTo(cx-6*d,cy-fl/2+2*d);ctx.lineTo(cx+6*d,cy-fl/2+2*d);ctx.closePath();
   ctx.fillStyle=css('--robot');ctx.fill();
   ctx.beginPath();ctx.arc(cx,cy,3*d,0,2*Math.PI);ctx.fill();
+  // people from the human radar (robot frame: x ahead, y left -- not rotated by the lidar offset)
+  for(const p of (last.people||[])){
+    const mm=p.distance_m*1000;if(mm>maxmm*1.05)continue;
+    const m=$('mirror').checked?-1:1;
+    const x=cx-p.y_m*1000*scale*m,y=cy-p.x_m*1000*scale;
+    ctx.strokeStyle=css('--person');ctx.fillStyle=css('--person');ctx.lineWidth=2*d;
+    ctx.beginPath();ctx.arc(x,y,9*d,0,2*Math.PI);ctx.stroke();
+    ctx.globalAlpha=.35;ctx.beginPath();ctx.arc(x,y,9*d,0,2*Math.PI);ctx.fill();ctx.globalAlpha=1;
+    ctx.font=`${11*d}px system-ui`;ctx.fillText(p.distance_m.toFixed(1)+' m',x+12*d,y+4*d);
+  }
   // nearest
   if(last.nearest&&last.nearest.mm<=maxmm){
     const [x,y]=toXY(last.nearest.angle,last.nearest.mm,cx,cy,scale);
@@ -125,6 +137,8 @@ function side(b){b=Math.round(b);if(Math.abs(b)<=2)return 'ahead';if(Math.abs(b)
 function panel(s){
   $('hz').textContent=s.hz?s.hz+' Hz':'–';$('np').textContent=s.points.length;
   $('near').textContent=s.nearest?(s.nearest.mm/10).toFixed(1)+' cm, '+side(bearing(s.nearest.angle)):'–';
+  const ppl=s.people||[];$('ppl').textContent=s.people===null||s.people===undefined?'radar off':
+    ppl.length?ppl.map(p=>`${p.distance_m.toFixed(1)} m ${p.bearing_deg>0?p.bearing_deg.toFixed(0)+'° left':p.bearing_deg<0?(-p.bearing_deg).toFixed(0)+'° right':'ahead'}`).join(', '):'nobody';
   $('own').textContent=s.own_points;$('cnt').textContent=s.count;$('cfgoff').textContent='(config: '+s.offset+'°)';$('ownlbl').textContent=`Robot's own parts (under ${(s.self_mm/10).toFixed(0)} cm)`;
   if(!s.blind.length){$('blind').innerHTML='<span class="ok">None — full 360° coverage</span>'}
   else{$('blind').innerHTML=s.blind.map(([a,b,w])=>`<div class="warn">${w}° wide: ${side(bearing(a))} to ${side(bearing(b+1))}</div>`).join('')+

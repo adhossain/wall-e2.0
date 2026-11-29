@@ -33,6 +33,22 @@ corrected for the current (sag under load, lift on the charger) and a Li-ion
 curve, so it is neither fooled by the charger nor by a motor start. 100 %
 only once the charger has finished.
 
+BATTERY INA219 (fw 8). With battery.source "ina219_battery" the pack voltage
+and the NET battery current (charge in minus the robot's draw) come from the
+INA219 in the main battery wire (/esp32/battery), standing in for the
+LTC2944. It only measures: nothing counts while the robot is off, so after a
+start the gauge re-anchors from the rest voltage (battery_gauge). Which
+charger is plugged in comes from the two dividers on the ESP32's ADS1115:
+A0 = DC jack (green BMS C+), A3 = USB-C input.
+
+REAR CLIFF (fw 8). A second analog IR sensor behind the rear wheels, ADS A1,
+arrives on /esp32/cliff_rear_v. RearCliff judges it with its own threshold
+from calibration.json -> cliff_rear (walle_tools cliff_cal --rear) and
+publishes /cliff/rear/state; the base node refuses REVERSING on a confirmed
+drop. Uncalibrated it reports "not calibrated" and blocks nothing: reversing
+is the car's way away from a front edge, so it must not be stopped by a
+sensor nobody has measured yet.
+
 BATTERY LOG. Once a minute, asleep or awake, a line goes to
 ~/.walle/battery/YYYY-MM.csv: volts, rest volts, percent, the robot's draw,
 the charger current, amp-hours since the last full charge, awake/asleep and
@@ -84,7 +100,13 @@ DEFAULTS = {
     # Where the pack voltage comes from: "ina219" = the INA219's bus voltage
     # (VIN- sits on BMS P+; falls back to the divider if it goes quiet), or
     # "adc" = the divider on battery.channel.
-    "battery.source": "ina219",
+    "battery.source": "ina219",          # or "ina219_battery" (fw 8, battery INA219)
+    # -- chargers: divider ratios on the ESP32's ADS1115 (pin volts x ratio = input volts)
+    "charger.jack_channel": 0,
+    "charger.jack_ratio": 30.6,          # 578k / 19.5k as built
+    "charger.usbc_channel": 3,
+    "charger.usbc_ratio": 7.8,           # 102k / 15k as built
+    "charger.plugged_v": 15.0,           # above this a charger counts as plugged in
     # -- cliff
     "cliff.enabled": True,
     "cliff.channel": 1,
@@ -121,6 +143,61 @@ BATTERY_ABSENT_V = 1.0
 
 PAUSED = "paused while asleep"
 OFF_SCALE = "reading off the scale -- something right under the cliff sensor"
+
+
+class RearCliff:
+    """The rear cliff sensor: threshold + confirm count + spike ceiling, like the
+    front one but without the noise judge (it only ever blocks reversing)."""
+
+    def __init__(self, node: Node, confirm: int) -> None:
+        saved = calibration.read().get("cliff_rear", {})
+        self.threshold = saved.get("threshold_v")
+        self.max_plausible = float(saved.get("max_plausible_v", 3.2))
+        self.confirm = confirm
+        self.below_count = 0
+        self.voltage = math.nan
+        self.at = 0.0
+        self.detected = False
+        self.spikes = 0
+        self.pub = node.create_publisher(CliffState, "/cliff/rear/state", SENSOR)
+        self.raw_pub = node.create_publisher(Float32, "/cliff/rear/raw", SENSOR)
+        self.node = node
+        node.create_subscription(Float32, "/esp32/cliff_rear_v", self._on_sample, 50)
+
+    @property
+    def calibrated(self) -> bool:
+        return self.threshold is not None
+
+    def _on_sample(self, msg: Float32) -> None:
+        v = float(msg.data)
+        if self.raw_pub.get_subscription_count():
+            self.raw_pub.publish(Float32(data=v))
+        out = CliffState()
+        out.header.stamp = self.node.get_clock().now().to_msg()
+        out.threshold = float(self.threshold) if self.calibrated else math.nan
+        out.battery_voltage = math.nan
+        if v > self.max_plausible:
+            self.spikes += 1
+            out.voltage, out.fault = float(self.voltage), OFF_SCALE
+        elif not self.calibrated:
+            self.voltage, self.at = v, time.monotonic()
+            out.voltage, out.fault = v, "not calibrated -- run cliff_cal --rear"
+        else:
+            self.voltage, self.at = v, time.monotonic()
+            below = v < float(self.threshold)
+            self.below_count = self.below_count + 1 if below else 0
+            self.detected = self.below_count >= self.confirm
+            out.voltage, out.below, out.detected, out.healthy = v, below, self.detected, True
+        out.spikes = self.spikes
+        self.pub.publish(out)
+
+    def status(self) -> dict:
+        fresh = time.monotonic() - self.at < 1.0
+        return {"calibrated": self.calibrated, "threshold": self.threshold,
+                "voltage": round(self.voltage, 3) if fresh else None,
+                "detected": self.detected and fresh, "spikes": self.spikes,
+                "fault": "" if self.calibrated and fresh else
+                "not calibrated -- run cliff_cal --rear" if not self.calibrated else "no reading"}
 
 
 class EspAdc:
@@ -229,9 +306,20 @@ class PowerNode(Node):
         self.charger_at = 0.0
         self.load_a = math.nan             # what the robot draws (ACS712 on the load line)
         self.voltage_source = ""
+        # battery INA219 (fw 8): net amps into the battery, pack volts
+        self.bat_a = math.nan
+        self.bat_v = math.nan
+        self.bat_ah = math.nan
+        self.bat_at = 0.0
+        self.analog = [math.nan] * 4
 
         if self.on_esp32:
             self.create_subscription(Float32MultiArray, "/esp32/charger", self._on_charger, 10)
+            self.create_subscription(Float32MultiArray, "/esp32/battery", self._on_battery_ina, 10)
+            self.create_subscription(Float32MultiArray, "/esp32/analog", self._on_analog_pins, 10)
+            self.rear_cliff = RearCliff(self, int(self.p.cliff_confirm_samples))
+        else:
+            self.rear_cliff = None
         self.battery_pub = self.create_publisher(BatteryState, "/battery", 10)
         self.cliff_pub = self.create_publisher(CliffState, "/cliff/state", SENSOR)
         # Every conversion, spikes included -- for calibration tools only.
@@ -313,13 +401,40 @@ class PowerNode(Node):
     def _charger_fresh(self) -> bool:
         return time.monotonic() - self.charger_at < 2.0
 
+    def _on_battery_ina(self, msg: Float32MultiArray) -> None:
+        if len(msg.data) < 3:
+            return
+        self.bat_a, self.bat_v, self.bat_ah = (float(x) for x in msg.data[:3])
+        self.bat_at = time.monotonic()
+        self._update_charging()
+
+    def _battery_ina_fresh(self) -> bool:
+        return self.p.battery_source == "ina219_battery" and time.monotonic() - self.bat_at < 2.0
+
+    def _on_analog_pins(self, msg: Float32MultiArray) -> None:
+        self.analog = [float(x) for x in msg.data[:4]] + [math.nan] * (4 - len(msg.data[:4]))
+
+    def chargers(self) -> dict:
+        """Input voltages of both chargers from their dividers, and which are plugged in."""
+        def volts(channel: int, ratio: float) -> float | None:
+            pin = self.analog[channel] if 0 <= channel < len(self.analog) else math.nan
+            return None if math.isnan(pin) else round(pin * ratio, 2)
+        jack = volts(int(self.p.charger_jack_channel), float(self.p.charger_jack_ratio))
+        usbc = volts(int(self.p.charger_usbc_channel), float(self.p.charger_usbc_ratio))
+        limit = float(self.p.charger_plugged_v)
+        return {"dc_jack_v": jack, "usb_c_v": usbc,
+                "plugged": [name for name, v in (("DC jack", jack), ("USB-C", usbc))
+                            if v is not None and v > limit]}
+
     def _update_charging(self) -> None:
         """Charging = current flowing in from the charger. With the INA219 in
         the charger line that is measured directly, so the robot's own draw
         cannot flip it. Without it (or with the ACS712 in the pack lead), the
         net pack current decides, as before. Hysteresis: on above the
         threshold, off below half of it."""
-        if self._charger_fresh():
+        if self._battery_ina_fresh():
+            flow = self.bat_a            # net: covers both chargers, minus the robot's draw
+        elif self._charger_fresh():
             flow = self.charger_a
         elif self.p.current_line == "battery" and not math.isnan(self.current_a):
             flow = self.current_a
@@ -331,6 +446,8 @@ class PowerNode(Node):
 
     def battery_current(self) -> float:
         """Amps into the battery (+ charging, - discharging), the ROS convention."""
+        if self._battery_ina_fresh():
+            return self.bat_a
         if self.p.current_line == "battery":
             return self.current_a
         if math.isnan(self.load_a):
@@ -356,7 +473,10 @@ class PowerNode(Node):
         self._update_charging()
 
     def _read_battery(self) -> None:
-        if self.p.battery_source == "ina219" and self._charger_fresh() and self.charger_v > 0.5:
+        if self._battery_ina_fresh() and self.bat_v > 0.5:
+            self.voltage_source = "battery INA219"
+            self.samples.append(self.bat_v)
+        elif self.p.battery_source == "ina219" and self._charger_fresh() and self.charger_v > 0.5:
             self.voltage_source = "INA219"
             self.samples.append(self.charger_v)
         else:
@@ -576,7 +696,11 @@ class PowerNode(Node):
                         "voltage_source": self.voltage_source,
                         "current_pin_v": None if math.isnan(self.current_pin_v)
                         else round(self.current_pin_v, 4),
-                        "current_calibrated": self.charging is not None},
+                        "current_calibrated": self.charging is not None,
+                        "battery_ina219": None if not self._battery_ina_fresh() else
+                        {"current_a": round(self.bat_a, 3), "voltage": round(self.bat_v, 2),
+                         "ah_since_esp32_start": round(self.bat_ah, 4)},
+                        "chargers": self.chargers()},
             "cliff": {"enabled": self.p.cliff_enabled, "bypassed": self.bypassed,
                       "battery_v": round(self.voltage, 2) if self.voltage else None,
                       "min_battery_v": self.p.cliff_min_battery_v,
@@ -587,6 +711,7 @@ class PowerNode(Node):
                       else round(self.cliff_voltage, 3),
                       "threshold": self.threshold, "max_plausible_v": self.max_plausible,
                       "spikes": self.spikes},
+            "cliff_rear": self.rear_cliff.status() if self.rear_cliff else None,
         }
         if not self.adc.available:
             level, message = ERROR, self.fault

@@ -197,7 +197,10 @@ How it works:
   learned names, bearing from the nose, head ToF distance), `husky_mode`,
   `learn_face` (names whoever is in the middle of its picture), `track`
   (the gimbal keeps a name, id or the middle object centred, so the head ToF
-  ranges it); plus `lights` and `go_to_sleep` (after the current answer).
+  ranges it); for the HLK-LD2450 human radar on the body: `find_people`
+  (each person's distance and bearing; it can turn the head to each one so
+  the HuskyLens names them), and radar people in `who_is_there` and
+  `get_surroundings`; plus `lights` and `go_to_sleep` (after the current answer).
   `drive` and `explore` refuse while a person has the movement guards off.
 - `walle_web/skills.py` does the work in the bridge. `get_surroundings`
   sweeps the body along each steering arc with the lidar guard's own check,

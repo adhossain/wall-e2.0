@@ -45,18 +45,18 @@ void setup() {
   delay(3000);   // give the HuskyLens time to boot
   Serial.println("\n=== I2C troubleshooting ===");
   levels(21, 22, "bus1");
-  levels(16, 17, "bus2");
+  levels(16, 27, "bus2");
   Serial.println("bus1 (gimbal ToF expected 0x29, ADS 0x48):");
   scanPins(21, 22, "(normal)");
   scanPins(22, 21, "(swapped)");
   Serial.println("bus2 (HuskyLens expected 0x32):");
-  scanPins(16, 17, "(normal)");
-  scanPins(17, 16, "(swapped)");
+  scanPins(16, 27, "(normal)");
+  scanPins(27, 16, "(swapped)");
   Serial.println("HuskyLens in UART mode? (T is its TX, R its RX)");
-  huskyUart(16, 17, 9600);
-  huskyUart(17, 16, 9600);
-  huskyUart(16, 17, 115200);
-  huskyUart(17, 16, 115200);
+  huskyUart(16, 27, 9600);
+  huskyUart(27, 16, 9600);
+  huskyUart(16, 27, 115200);
+  huskyUart(27, 16, 115200);
   Serial.println("=== done ===");
 }
 

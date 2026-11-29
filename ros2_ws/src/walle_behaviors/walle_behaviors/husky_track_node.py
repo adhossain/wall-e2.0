@@ -14,8 +14,16 @@ centring is what makes the distance belong to the face.
                                  "pause"       hold still for pause_s -- sent by the
                                                web bridge on every manual gimbal move
     /gimbal/cmd          (out) RELATIVE pan/tilt steps
-    /husky_track/status        target, state (off|tracking|centred|lost|paused|asleep),
-                               the error in pixels
+    /radar/targets       (in)  the human radar's people (person_fusion picks ours)
+    /joint_states        (in)  head pan, to turn picture offsets into bearings
+    /husky_track/status        target, state (off|tracking|centred|lost|radar|paused|asleep),
+                               the error in pixels, and the fused distance:
+                               distance_cm + distance_source (tof|radar), bearing_deg
+
+Distance: the head ToF while the target is centred and close, the matched
+radar target otherwise (person_fusion). With the face lost, the radar track
+is followed: the head turns toward it ("radar" state) so the camera can find
+the face again.
 
 It only turns the head. Finding someone who is not in view (scanning) and
 driving toward them come later, on top of this.
@@ -28,6 +36,7 @@ import math
 import time
 
 from rclpy.node import Node
+from sensor_msgs.msg import JointState
 from std_msgs.msg import String
 
 from walle_hardware.node_util import (OK, WARN, StatusPublisher, declare, run, slow_when_asleep,
@@ -35,6 +44,7 @@ from walle_hardware.node_util import (OK, WARN, StatusPublisher, declare, run, s
 from walle_interfaces.msg import GimbalCommand
 
 from .filters import PID
+from .person_fusion import PersonFusion
 
 DEFAULTS = {
     "kp": 0.05,                 # degrees per pixel of error (HuskyLens ~5 px/deg)
@@ -47,6 +57,14 @@ DEFAULTS = {
     "lost_s": 1.0,              # no sighting this long -> "lost" (holds still, keeps the target)
     "pause_s": 2.0,             # after a manual gimbal move
     "near_px": 90.0,            # an unlearned target is the box nearest its last place
+    # radar assist (person_fusion)
+    "radar.enabled": True,
+    "radar.match_deg": 10.0,    # radar target this close to the face's bearing = that person
+    "radar.continuity_m": 0.6,
+    "radar.tof_max_cm": 250.0,  # trust the head ToF up to here
+    "radar.tof_agree_cm": 30.0, # ToF this far from the radar target: it is ranging something else
+    "radar.follow_lost": True,  # face lost: turn the head toward the radar track
+    "radar.min_turn_deg": 3.0,
     "status_hz": 4.0,
 }
 
@@ -134,6 +152,12 @@ class HuskyTrackNode(Node):
         self.last_frame = None
         self.head_cm = None
         self.name = ""
+        self.fusion = PersonFusion(self.p.radar_match_deg, self.p.radar_continuity_m,
+                                   self.p.radar_tof_max_cm, self.p.radar_tof_agree_cm)
+        self.fused = {"distance_cm": None, "source": None, "bearing_deg": None, "radar_match": None}
+        self.head_pan = 0.0
+        self.create_subscription(String, "/radar/targets", self._on_radar, 10)
+        self.create_subscription(JointState, "/joint_states", self._on_joints, 10)
         self.create_subscription(String, "/huskylens/results", self._on_results, 10)
         self.create_subscription(String, "/husky_track/command", self._on_command, 10)
         watch_power_mode(self, self._on_power)
@@ -141,6 +165,36 @@ class HuskyTrackNode(Node):
 
     def _on_power(self, sleeping: bool) -> None:
         self.sleeping = sleeping
+
+    def _on_joints(self, msg: JointState) -> None:
+        try:
+            self.head_pan = math.degrees(msg.position[msg.name.index("pan_joint")])
+        except (ValueError, IndexError):
+            pass
+
+    def _on_radar(self, msg: String) -> None:
+        if not self.p.radar_enabled:
+            return
+        try:
+            self.fusion.update_radar(json.loads(msg.data).get("targets") or [], time.monotonic())
+        except (ValueError, KeyError, TypeError):
+            pass
+
+    def _fuse(self, target: dict | None, now: float) -> None:
+        bearing = None if target is None else self.fusion.camera_bearing(self.head_pan, target["x"])
+        head_cm = self.head_cm if isinstance(self.head_cm, (int, float)) else None
+        self.fused = self.fusion.fuse(now, bearing, head_cm, self.state == "centred")
+
+    def _follow_radar(self, now: float) -> bool:
+        """Face out of view: turn the head toward the radar track. True if it did."""
+        if not (self.p.radar_enabled and self.p.radar_follow_lost) or not self.fusion.track_fresh(now):
+            return False
+        delta = self.fusion.track.bearing_deg - self.head_pan
+        if abs(delta) >= self.p.radar_min_turn_deg:
+            step = max(-self.p.max_step_deg, min(self.p.max_step_deg, delta)) * self.p.pan_sign
+            self.gimbal_pub.publish(GimbalCommand(mode=GimbalCommand.RELATIVE, pan=float(step),
+                                                  tilt=0.0, speed=float(self.p.speed_dps)))
+        return True
 
     def _on_command(self, msg: String) -> None:
         words = msg.data.split()
@@ -151,6 +205,7 @@ class HuskyTrackNode(Node):
                 self.tracker.follow_near(float(words[1]), float(words[2]))
             elif words[0] == "off":
                 self.tracker.stop()
+                self.fusion.reset()
             elif words[0] == "pause":
                 self.paused_until = time.monotonic() + self.p.pause_s
                 self.tracker._reset()
@@ -177,6 +232,7 @@ class HuskyTrackNode(Node):
         self.last_frame = frame
         if self.tracker.target_id is None:
             self.state = "off"
+            self.fused = {"distance_cm": None, "source": None, "bearing_deg": None, "radar_match": None}
             return
         now = time.monotonic()
         if self.sleeping:
@@ -184,8 +240,9 @@ class HuskyTrackNode(Node):
             return
         move = self.tracker.step(data.get("objects") or [])
         if move is None:
+            self._fuse(None, now)
             if now - self.seen_at > self.p.lost_s:
-                self.state = "lost"
+                self.state = "radar" if (now >= self.paused_until and self._follow_radar(now)) else "lost"
             return
         self.seen_at = now
         target = self.tracker.pick(data.get("objects") or [])
@@ -195,6 +252,7 @@ class HuskyTrackNode(Node):
             return
         pan, tilt = move
         self.state = "tracking" if (pan or tilt) else "centred"
+        self._fuse(target, now)
         if pan or tilt:
             self.gimbal_pub.publish(GimbalCommand(mode=GimbalCommand.RELATIVE, pan=float(pan),
                                                   tilt=float(tilt), speed=float(self.p.speed_dps)))
@@ -205,7 +263,11 @@ class HuskyTrackNode(Node):
         error = None if t.error is None else [round(t.error[0]), round(t.error[1])]
         status = {"target": target, "name": self.name if t.target_id else "", "state": self.state
                   if t.target_id is not None else "off", "error_px": error,
-                  "head_cm": self.head_cm if self.state == "centred" else None}
+                  "head_cm": self.head_cm if self.state == "centred" else None,
+                  "distance_cm": self.fused["distance_cm"] if t.target_id is not None else None,
+                  "distance_source": self.fused["source"] if t.target_id is not None else None,
+                  "bearing_deg": self.fused["bearing_deg"] if t.target_id is not None else None,
+                  "radar_match": self.fused["radar_match"] if t.target_id is not None else None}
         level = WARN if self.state == "lost" else OK
         self.status.publish(status, level, f"{status['state']}"
                             + (f" on {target}" if target is not None else ""))

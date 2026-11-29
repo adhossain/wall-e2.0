@@ -127,6 +127,10 @@ def who_is_there(_args: dict) -> list[dict]:
     return _text(_command("claudeWho"))
 
 
+def find_people(args: dict) -> list[dict]:
+    return _text(_command("claudeFindPeople", {"identify": args.get("identify", True)}, timeout=60))
+
+
 def husky_mode(args: dict) -> list[dict]:
     return _text(_command("claudeHuskyMode", {"mode": args.get("mode", "")}))
 
@@ -197,6 +201,13 @@ TOOLS = {
                      "picture, its bearing from your nose (+ left), and its size. Also the "
                      "head ToF distance to whatever is in the middle of the picture, and what "
                      "you are tracking. Use it to find out who is in front of you.", {}),
+    "find_people": (find_people,
+                    "Find the people around you with the human radar (HLK-LD2450, sees about "
+                    "60 deg either side of your nose, out to 6 m, best when people move): "
+                    "distance and bearing (+ left) of each, nearest first. With identify "
+                    "(default true) your camera head turns to each one and the HuskyLens "
+                    "says who it is. Use it to find someone who is not in front of you.",
+                    {"identify": {"type": "boolean"}}),
     "husky_mode": (husky_mode,
                    "Switch what the HuskyLens looks for: face (recognise people), objects "
                    "(20 everyday kinds: person, cat, dog, bottle, chair...), tracking (one "

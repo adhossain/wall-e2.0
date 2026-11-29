@@ -10,6 +10,21 @@ port; everything the board measures comes out as ordinary topics.
                                               volts (NaN = not sampled), 4 Hz -> power node
     /esp32/charger                            std_msgs/Float32MultiArray [amps into the battery,
                                               volts at VIN-], INA219 in the charger line, 10 Hz
+    /esp32/battery                            std_msgs/Float32MultiArray [amps into the battery
+                                              (+ charging, - robot drawing), pack volts, amp-hours
+                                              into the battery since the ESP32 started], battery
+                                              INA219 (fw 8), 10 Hz -> power node
+    /esp32/cliff_rear_v                       std_msgs/Float32, ADS1115 A1 (rear cliff), 100 Hz
+    /radar/targets                            std_msgs/String, JSON, ~10 Hz: HLK-LD2450 people
+                                              [{x_m, y_m, distance_m, bearing_deg, speed_mps}],
+                                              robot frame (x ahead, y left), bearing + = left.
+                                              With the radar on the camera head (radar.on_head)
+                                              the live pan/tilt from /joint_states is applied;
+                                              while the head turns faster than
+                                              radar.head_moving_dps, speeds are null (the
+                                              whole room seems to slide) and head_moving is true.
+    /huskylens/power (in)                     std_msgs/Bool: HuskyLens power switch (GPIO18).
+                                              It is also switched off while the robot sleeps.
     /sonar/status                             the old sonar node's status, so the web UI and
                                               behaviours read the bumper ToFs unchanged
     /huskylens/results                        std_msgs/String, JSON, ~10 Hz: mode, learned
@@ -38,7 +53,7 @@ import math
 import time
 
 from rclpy.node import Node
-from sensor_msgs.msg import Range
+from sensor_msgs.msg import JointState, Range
 from std_msgs.msg import Bool, Float32, Float32MultiArray, Int32MultiArray, String, UInt8MultiArray
 
 from .calibration import config_dir
@@ -57,6 +72,19 @@ DEFAULTS = {
     "quiet_when_asleep": True,
     "ina219.shunt_ohms": 0.1,        # the module's stock R100
     "ina219.offset_a": 0.0,          # zero offset, measured with the charger unplugged
+    # Battery INA219 (fw 8, bus 1): stands in for the LTC2944. Shunt R005 in the main
+    # battery wire; sign +1 if a charging current reads positive as wired.
+    "battery.shunt_ohms": 0.005,
+    "battery.sign": 1.0,
+    "battery.offset_a": 0.0,         # zero offset (amps, after the sign), robot off
+    # LD2450 radar: where it sits on the robot and which way it faces
+    "radar.x_m": 0.10,               # ahead of base_link
+    "radar.yaw_deg": 0.0,            # 0 = facing forward
+    "radar.max_m": 6.0,              # targets further away are dropped
+    "radar.on_head": True,           # mounted on the pan/tilt head, looking where the cameras look
+    "radar.pan_offset_deg": 0.0,     # head pan reading when the head looks straight ahead
+    "radar.head_moving_dps": 25.0,   # head turning faster than this: radar speeds unreliable
+    "husky_off_when_asleep": True,
     "tof.max_m": 4.0,
     "tof.min_m": 0.04,
     "tof.field_of_view_deg": 27.0,
@@ -162,6 +190,16 @@ class Esp32Node(Node):
         self.analog_pub = self.create_publisher(Float32MultiArray, "/esp32/analog", 10)
         self.charger_pub = self.create_publisher(Float32MultiArray, "/esp32/charger", 10)
         self.charger = None
+        self.battery_pub = self.create_publisher(Float32MultiArray, "/esp32/battery", 10)
+        self.battery = None
+        self.cliff_rear_pub = self.create_publisher(Float32, "/esp32/cliff_rear_v", 50)
+        self.radar_pub = self.create_publisher(String, "/radar/targets", 10)
+        self.radar = []
+        self.radar_at = 0.0
+        self.head = (0.0, 0.0, 0.0)  # pan deg (+ left), tilt deg (+ down), when
+        self.head_rate = 0.0         # pan speed, deg/s
+        self.husky_power = True
+        self.raw = {}               # last raw values of every frame, for the device check
         self.sonar_status_pub = self.create_publisher(String, "/sonar/status", LATCHED)
         self.husky_pub = self.create_publisher(String, "/huskylens/results", 10)
         self.husky_settings = HuskySettings()
@@ -188,6 +226,8 @@ class Esp32Node(Node):
         self.create_subscription(UInt8MultiArray, "/esp32/oled", self._on_oled, 2)
         self.create_subscription(Bool, "/esp32/oled_power", self._on_oled_power, 2)
         self.create_subscription(String, "/huskylens/command", self._on_husky_command, 10)
+        self.create_subscription(Bool, "/huskylens/power", self._on_husky_power, 2)
+        self.create_subscription(JointState, "/joint_states", self._on_joints, 10)
         watch_power_mode(self, self._on_power)
         self.link = Link(self.p.port, self.p.baud, self._on_event)
         slow_when_asleep(self, self.create_timer(0.1, self._watch), 0.5)
@@ -196,6 +236,15 @@ class Esp32Node(Node):
     def _on_power(self, sleeping: bool) -> None:
         self.sleeping = sleeping
         self._send_quiet()
+        if self.p.husky_off_when_asleep:
+            self._set_husky_power(not sleeping)
+
+    def _set_husky_power(self, on: bool) -> None:
+        self.husky_power = on
+        self.link.write(encode(f"U,{1 if on else 0}"))
+
+    def _on_husky_power(self, msg: Bool) -> None:
+        self._set_husky_power(bool(msg.data))
 
     def _send_quiet(self) -> None:
         """Quiet while asleep, full rate awake. Re-sent every few seconds while
@@ -222,21 +271,38 @@ class Esp32Node(Node):
             self.enc_pub.publish(Int32MultiArray(data=[value.left, value.right, *self.bad]))
             if value.cliff_v is not None:
                 self.cliff_pub.publish(Float32(data=float(value.cliff_v)))
+            if value.cliff_rear_v is not None:
+                self.cliff_rear_pub.publish(Float32(data=float(value.cliff_rear_v)))
         elif kind == "tof":
             self._rates["T"] += 1
             name, mm, status = value
+            self.raw[f"tof_{name}"] = {"mm": mm, "status": status}
             tof = self.tofs[name]
             self._publish_range(name, tof.reading(mm, status))
         elif kind == "analog":
             self.analog = value
+            self.raw["ads1115_mV"] = {f"A{ch}": None if v is None else round(v * 1000) for ch, v in value.items()}
             data = [value.get(ch) for ch in range(4)]
             self.analog_pub.publish(Float32MultiArray(
                 data=[math.nan if v is None else float(v) for v in data]))
         elif kind == "charger":
             shunt_v, bus_v = value
+            self.raw["charger_ina219"] = {"shunt_uV": round(shunt_v * 1e6), "bus_mV": round(bus_v * 1000)}
             amps = shunt_v / self.p.ina219_shunt_ohms - self.p.ina219_offset_a
             self.charger = (amps, bus_v)
             self.charger_pub.publish(Float32MultiArray(data=[float(amps), float(bus_v)]))
+        elif kind == "battery":
+            shunt_v, bus_v, int_vs = value
+            self.raw["battery_ina219"] = {"shunt_uV": round(shunt_v * 1e6), "bus_mV": round(bus_v * 1000),
+                                          "sum_uVs": round(int_vs * 1e6)}
+            sign, ohms = float(self.p.battery_sign), float(self.p.battery_shunt_ohms)
+            amps = sign * shunt_v / ohms - self.p.battery_offset_a
+            ah = sign * int_vs / ohms / 3600.0
+            self.battery = (amps, bus_v, ah)
+            self.battery_pub.publish(Float32MultiArray(data=[float(amps), float(bus_v), float(ah)]))
+        elif kind == "radar":
+            self.raw["radar"] = [list(t) for t in value]
+            self._on_radar(value)
         elif kind == "husky":
             self._on_husky(value)
         elif kind == "info":
@@ -244,6 +310,55 @@ class Esp32Node(Node):
             self.bad = (value.bad_left, value.bad_right)
             for name in self.tofs:
                 self.tofs[name].present = value.devices.get(f"tof_{name}")
+
+    def _on_joints(self, msg: JointState) -> None:
+        """Head angles from the gimbal (pan + left, tilt + down, as the URDF has them)."""
+        try:
+            pan = math.degrees(msg.position[msg.name.index("pan_joint")])
+            tilt = math.degrees(msg.position[msg.name.index("tilt_joint")])
+        except (ValueError, IndexError):
+            return
+        now = time.monotonic()
+        old_pan, _, at = self.head
+        if at and now > at:
+            self.head_rate = abs(pan - old_pan) / (now - at)
+        self.head = (pan, tilt, now)
+
+    def head_moving(self) -> bool:
+        # /joint_states is only sent while the head moves (plus 1 Hz): a stale rate is "still"
+        return time.monotonic() - self.head[2] < 0.3 and self.head_rate > self.p.radar_head_moving_dps
+
+    def _on_radar(self, targets) -> None:
+        """LD2450 targets (x mm, + = right of the sensor; y mm, ahead; speed cm/s) ->
+        robot frame (x ahead, y left), metres. Asleep: once a second."""
+        now = time.monotonic()
+        self.radar_at = now
+        yaw_deg, tilt = self.p.radar_yaw_deg, 0.0
+        if self.p.radar_on_head:
+            yaw_deg += self.head[0] - self.p.radar_pan_offset_deg
+            tilt = math.radians(self.head[1])
+        yaw = math.radians(yaw_deg)
+        moving = self.p.radar_on_head and self.head_moving()
+        people = []
+        for x_mm, y_mm, v_cms in targets:
+            fwd, left = y_mm / 1000.0, -x_mm / 1000.0          # sensor frame -> x ahead, y left
+            dist = math.hypot(fwd, left)
+            if dist > self.p.radar_max_m:
+                continue
+            fwd *= math.cos(tilt)                               # head tilted: horizontal part
+            rx = self.p.radar_x_m + fwd * math.cos(yaw) - left * math.sin(yaw)
+            ry = fwd * math.sin(yaw) + left * math.cos(yaw)
+            people.append({"x_m": round(rx, 2), "y_m": round(ry, 2),
+                           "distance_m": round(math.hypot(rx, ry), 2),
+                           "bearing_deg": round(math.degrees(math.atan2(ry, rx)), 1),
+                           "speed_mps": None if moving else round(v_cms / 100.0, 2)})
+        self.radar = people
+        if self.sleeping and now - getattr(self, "_radar_pub_at", 0.0) < 1.0:
+            return
+        self._radar_pub_at = now
+        self.radar_pub.publish(String(data=json.dumps({"targets": people, "count": len(people),
+                                                       "head_moving": moving,
+                                                       "head_pan_deg": round(self.head[0], 1)})))
 
     def _publish_range(self, name: str, value: float) -> None:
         msg = Range()
@@ -394,6 +509,12 @@ class Esp32Node(Node):
 
         info = self.info
         parser = self.link.parser
+        # A command can be lost (e.g. sent while the port was still opening): if the board
+        # says the HuskyLens power differs from what we want, send it again (every 2 s).
+        if (info and "husky_power" in info.devices and info.devices["husky_power"] != self.husky_power
+                and info.firmware >= 8 and now - getattr(self, "_husky_power_sent", 0.0) > 2.0):
+            self._husky_power_sent = now
+            self.link.write(encode(f"U,{1 if self.husky_power else 0}"))
         status = {
             "port": self.p.port, "connected": self.link.connected, "link_up": link_up,
             "error": self.link.error, "last_frame_age": None if age is None else round(age, 2),
@@ -409,6 +530,22 @@ class Esp32Node(Node):
                          "right": self.sample.right if self.sample else None,
                          "bad": {"left": self.bad[0], "right": self.bad[1]}},
             "cliff_v": self.sample.cliff_v if self.sample else None,
+            "cliff_rear_v": self.sample.cliff_rear_v if self.sample else None,
+            "battery": None if self.battery is None else
+            {"current_a": round(self.battery[0], 3), "voltage": round(self.battery[1], 2),
+             "ah_since_boot": round(self.battery[2], 4)},
+            "radar": {"targets": self.radar, "age_s": round(now - self.radar_at, 1) if self.radar_at else None,
+                      "frames": info.radar_frames if info else None},
+            "husky_power": self.husky_power,
+            # every sensor's last raw value, as the board sent it (device check)
+            "raw": dict(self.raw, encoders_counts={"left": self.sample.left if self.sample else None,
+                                                   "right": self.sample.right if self.sample else None,
+                                                   "glitches": list(self.bad)},
+                        cliffs_mV={"front": None if not self.sample or self.sample.cliff_v is None
+                                   else round(self.sample.cliff_v * 1000),
+                                   "rear": None if not self.sample or self.sample.cliff_rear_v is None
+                                   else round(self.sample.cliff_rear_v * 1000)},
+                        flags=info.devices if info else {}),
             "analog_v": {str(k): v for k, v in self.analog.items()},
             "charger": None if self.charger is None else
             {"current_a": round(self.charger[0], 3), "voltage": round(self.charger[1], 2)},

@@ -1,6 +1,6 @@
 // WALL-E ESP32 bring-up test: blinks the blue LED, prints a heartbeat and
 // scans both I2C buses every 5 s, naming the devices it knows.
-//   bus 1: SDA 21 / SCL 22   bus 2: SDA 16 / SCL 17
+//   bus 1: SDA 21 / SCL 22   bus 2: SDA 16 / SCL 27
 // Flash with:  firmware/esp32/esp.sh flash test   then: esp.sh monitor
 
 #include <Wire.h>
@@ -39,7 +39,7 @@ void setup() {
   Serial.begin(115200);
   pinMode(LED, OUTPUT);
   Wire.begin(21, 22, 100000);
-  bus2.begin(16, 17, 100000);
+  bus2.begin(16, 27, 100000);
   delay(500);
   Serial.println("\nWALL-E ESP32 test firmware");
 }
@@ -51,6 +51,6 @@ void loop() {
     last = millis() | 1;
     Serial.printf("--- uptime %lu s, free heap %u bytes\n", millis() / 1000, ESP.getFreeHeap());
     scan(Wire, "I2C bus 1 (21/22)");
-    scan(bus2, "I2C bus 2 (16/17)");
+    scan(bus2, "I2C bus 2 (16/27)");
   }
 }

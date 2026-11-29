@@ -30,7 +30,7 @@ is switched by the Pi's own kernel.
           │                                                         │
           │  I2C bus 1  SDA 21 / SCL 22 ── ADS1115, OLED, ToF head, │
           │                                (INA219 later)           │
-          │  I2C bus 2  SDA 16 / SCL 17 ── ToF front, ToF rear,     │
+          │  I2C bus 2  SDA 16 / SCL 27 ── ToF front, ToF rear,     │
           │                                HuskyLens                │
           │  Encoders   25/26 left, 32/33 right                     │
           │  XSHUT      4 front ToF, 13 rear ToF                    │
@@ -40,26 +40,30 @@ is switched by the Pi's own kernel.
 
 ## Pin map
 
+Full drawing with every device's wiring (November 2026 upgrade): https://claude.ai/artifact/Ct5nQosdQVVcyVZhVeyMPC
+
 | ESP32 GPIO | Function | Connects to |
 |---|---|---|
-| **21** | I2C bus 1 SDA | ADS1115, OLED, INA219 (later), head VL53L1X (head cable) |
+| **21** | I2C bus 1 SDA | ADS1115, OLED, head VL53L1X (head cable), battery INA219 0x40 (temporary gauge) |
 | **22** | I2C bus 1 SCL | same as above |
-| **16** | I2C bus 2 SDA | front + rear VL53L1X, HuskyLens T (head cable) |
-| **17** | I2C bus 2 SCL | front + rear VL53L1X, HuskyLens R (head cable) |
+| **16** | I2C bus 2 SDA | front + rear VL53L1X, LTC2944, INA219, PCA9548A (HuskyLens on its channel 0) |
+| **27** | I2C bus 2 SCL | same as bus 2 SDA (moved from GPIO17 on 2026-11-28: GPIO17 is shorted to ground on this board) |
+| 17 | **Do not use on this board** | stuck low (shorted to GND) |
 | **4** | XSHUT, front VL53L1X | front ToF XSHUT |
 | **13** | XSHUT, rear VL53L1X | rear ToF XSHUT |
-| **27** | ADS1115 ALERT (optional) | ADS1115 ALRT |
-| **25** | Left encoder A | left motor encoder |
-| **26** | Left encoder B | left motor encoder |
+| **25** | Left encoder B (A/B swapped in firmware after the 2026-11-29 rewiring) | left motor encoder |
+| **26** | Left encoder A | left motor encoder |
 | **32** | Right encoder A | right motor encoder |
 | **33** | Right encoder B | right motor encoder |
 | **14** | UART2 TX → Pi | Pi header pin 10 (GPIO15 / RXD) |
 | **23** | UART2 RX ← Pi | Pi header pin 8 (GPIO14 / TXD) |
-| VIN | 5 V in from the buck converter (set to 5.0 V), and 5 V out to sensors | buck output; HuskyLens, ACS712, cliff |
-| 3V3 | 3.3 V out (board regulator, 800 mA) | ADS1115, OLED, ToF ×3, encoders, INA219 |
+| VIN | 5 V in from the MP1584 (5.1 V), and the 5 V rail for sensors | HuskyLens (through the P-FET), radar, both cliff sensors, D4184 |
+| 3V3 | 3.3 V out (board regulator) | ADS1115, OLED, ToF ×3, encoders, INA219, PCA9548A, LTC2944 header |
 | GND | common ground | Pi, every sensor, battery negative |
-| 18, 19 | Spare | — |
-| 34, 35, 36, 39 | Spare (input only) | — |
+| **18** | HuskyLens power | D4184 module PWM (high = on) |
+| **19** | UART1 TX → radar | HLK-LD2450 RX |
+| **34** | UART1 RX ← radar | HLK-LD2450 TX |
+| 35, 36, 39 | Spare (input only) | — |
 | 0, 2, 5, 12, 15 | **Do not use** (boot strapping pins) | — |
 | 1, 3 | **Do not use** (USB serial, used for flashing) | — |
 

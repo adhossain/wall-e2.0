@@ -1,4 +1,4 @@
-// WALL-E ESP32 sensor board firmware.
+// WALL-E ESP32 sensor board firmware (fw 8, November 2026 hardware).
 //
 // Reads the sensors and streams them to the Pi over UART2, 115200 8N1:
 //   ESP32 D14 (TX) -> Pi GPIO15/RXD (pin 10), ESP32 D23 (RX) <- Pi GPIO14/TXD (pin 8), GND.
@@ -6,39 +6,52 @@
 //
 // Every frame is one text line: $<type>,<fields...>*<XOR checksum, 2 hex>\n
 // (checksum = XOR of every character between '$' and '*', as in NMEA).
+// Values are RAW (pin millivolts, shunt microvolts, register counts): the Pi applies
+// dividers, shunt ohms and signs from walle.yaml, and shows them in its device check.
 //
 // ESP32 -> Pi
-//   $S,<ms>,<encL>,<encR>,<cliff_mV>          100 Hz. Encoder counts are cumulative, signed,
-//                                              forward = up on both. Cliff = newest ADS A2 reading,
-//                                              -1 if none in the last 50 ms.
+//   $S,<ms>,<encL>,<encR>,<cliffF_mV>,<cliffR_mV>
+//                                              100 Hz. Encoder counts are cumulative, signed,
+//                                              forward = up on both. Cliffs = newest ADS A2 (front)
+//                                              and A1 (rear) readings, -1 if none in the last 50 ms.
 //   $T,<id>,<mm>,<status>                      each new ToF reading. id h = head (gimbal),
 //                                              f = front, r = rear. status = VL53L1X range status
 //                                              (0 valid, 2 signal fail, 4 out of bounds, ...),
 //                                              254 = read timeout.
-//   $A,<a0_mV>,<a1_mV>,<a3_mV>                 4 Hz. ADS A0 battery sensor pin, A1 ACS712 pin,
-//                                              A3 spare. Raw pin voltages: the Pi applies dividers.
-//   $P,<shunt_uV>,<bus_mV>                     10 Hz. INA219 (bus 1, 0x40) in the charger line:
-//                                              shunt voltage across its stock 0.1 ohm (signed,
-//                                              10 uV steps; 100 uV = 1 mA) and the voltage at
-//                                              VIN- (= the pack). Not sent if no INA219.
-//   $I,<fw>,<uptime_s>,<flags>,<badL>,<badR>,<rx_bad>,<tof_restarts>,<quiet>
+//   $A,<a0_mV>,<a1_mV>,<a2_mV>,<a3_mV>         4 Hz. All four ADS1115 pins: A0 DC jack divider
+//                                              (green BMS C+), A1 rear cliff, A2 front cliff,
+//                                              A3 USB-C input divider. -1 = no fresh reading.
+//   $P,<shunt_uV>,<bus_mV>                     10 Hz. Charger INA219 (bus 2, 0x40, R100) in the
+//                                              USB-C charger line. Not sent if it is missing.
+//   $B,<shunt_uV>,<bus_mV>,<int_uVs>           10 Hz. Battery INA219 (bus 1, 0x40, R005) in the
+//                                              main battery wire: shunt voltage as wired (the Pi
+//                                              applies the sign), bus voltage, and the shunt
+//                                              voltage summed over time since boot (uV x s,
+//                                              sampled every 20 ms) for coulomb counting -- the
+//                                              INA219 has no counter of its own.
+//   $R,<x1>,<y1>,<v1>,<x2>,<y2>,<v2>,<x3>,<y3>,<v3>
+//                                              ~10 Hz. HLK-LD2450 radar: up to 3 targets, x/y in
+//                                              mm (x + = right, y = ahead), v in cm/s; 0,0,0 = no
+//                                              target in that slot.
+//   $I,<fw>,<uptime_s>,<flags>,<badL>,<badR>,<rx_bad>,<tof_restarts>,<quiet>,<radar_frames>
 //                                              1 Hz. flags bits: 0 ADS, 1 head ToF, 2 front ToF,
-//                                              3 rear ToF, 4 OLED, 5 HuskyLens answers, 6 INA219. ToF bits
-//                                              mean "produced a reading in the last 1.5 s".
-//                                              tof_restarts = times a silent ToF was set up again.
-//                                              quiet = 1 while in quiet mode (fw 7).
+//                                              3 rear ToF, 4 OLED, 5 HuskyLens answers, 6 charger
+//                                              INA219, 7 battery INA219, 8 PCA9548A mux, 9 LTC2944
+//                                              present, 10 radar (frames in the last 2 s),
+//                                              11 HuskyLens power on. ToF bits mean "produced a
+//                                              reading in the last 1.5 s".
 //   $H,<algo>,<frame>,<learned>,<n>[,<k>,<id>,<x>,<y>,<w>,<h>]*n
-//                                              ~10 Hz while the HuskyLens answers (fw 6). algo =
-//                                              the mode the Pi last set (-1 none since boot; the
-//                                              HuskyLens can't be asked), frame = its frame counter,
-//                                              learned = IDs it has learned, n <= 8 objects. k b =
-//                                              block: x,y centre + w,h size; k a = arrow (line
-//                                              mode): x,y origin -> w,h target. 320x240 pixels.
-//                                              id 0 = seen but not learned.
+//                                              ~10 Hz while the HuskyLens answers. algo = the mode
+//                                              the Pi last set (-1 none since boot), frame = its
+//                                              frame counter, learned = IDs it has learned, n <= 8
+//                                              objects. k b = block: x,y centre + w,h size; k a =
+//                                              arrow (line mode): x,y origin -> w,h target.
+//                                              320x240 pixels. id 0 = seen but not learned.
 // Pi -> ESP32
 //   $D,<page 0-7>,<256 hex chars>              one 128-byte OLED page (byte = 8 vertical
 //                                              pixels, LSB on top), drawn as it arrives.
 //   $O,<0|1>                                   OLED off / on.
+//   $U,<0|1>                                   HuskyLens power off / on (GPIO18). On at boot.
 //   $K,<algo>                                  HuskyLens mode: 0 face recognition, 1 object
 //                                              tracking, 2 object recognition, 3 line tracking,
 //                                              4 colour recognition, 5 tag recognition,
@@ -46,15 +59,18 @@
 //   $L,<id>                                    HuskyLens: learn what is in front of it as <id>.
 //   $F                                         HuskyLens: forget everything in this mode.
 //   $N,<id>,<name>                             HuskyLens: the name shown on its screen (<= 20).
-//   $Z,<0|1>                                   quiet mode (fw 7), while the robot sleeps: the
-//                                              sensors keep running, but S goes to 4 Hz, each
-//                                              ToF to 2 Hz, P 2 Hz, A and H 1 Hz. It lapses by
-//                                              itself 15 s after the last $Z,1, so a Pi that
-//                                              stops asking always gets full rate back.
+//   $Z,<0|1>                                   quiet mode, while the robot sleeps: the sensors
+//                                              keep running, but S goes to 4 Hz, each ToF to
+//                                              2 Hz, P and B 2 Hz, A, H and R 1 Hz. It lapses by
+//                                              itself 15 s after the last $Z,1.
 //
-// Buses: bus 1 (21/22, 400 kHz) head ToF 0x29, OLED 0x3C, ADS1115 0x48, INA219 0x40.
-//        bus 2 (16/17, 100 kHz) front ToF 0x30 (XSHUT 4), rear ToF 0x31 (XSHUT 13), HuskyLens 0x32.
-// Encoders: left 25/26, right 32/33, full quadrature decode in interrupts.
+// Buses (both 100 kHz):
+//   bus 1 (SDA 21 / SCL 22): head ToF 0x29, OLED 0x3C, ADS1115 0x48, battery INA219 0x40.
+//   bus 2 (SDA 16 / SCL 27 -- GPIO17 is shorted to ground on this board): charger INA219 0x40,
+//         PCA9548A 0x70 (HuskyLens 0x32 on its channel 0), front ToF 0x30 (XSHUT 4),
+//         rear ToF 0x31 (XSHUT 13), LTC2944 0x64 (presence only until a working one is fitted).
+// Encoders: left A 26 / B 25 (rewired 2026-11-29), right A 32 / B 33, full quadrature decode.
+// HuskyLens power: GPIO18 (D4184 + P-FET), high = on. Radar: UART1 RX 34 / TX 19, 256000.
 // Flash: firmware/esp32/esp.sh flash walle
 
 #include <Wire.h>
@@ -62,27 +78,30 @@
 #include <VL53L1X.h>
 #include <U8g2lib.h>
 
-#define FW_VERSION 7
+#define FW_VERSION 8
 const int LINK_TX = 14, LINK_RX = 23;
 const long LINK_BAUD = 115200;
 const int XSHUT_F = 4, XSHUT_R = 13;
-const int CLIFF_CH = 2, BATT_CH = 0, ACS_CH = 1, SPARE_CH = 3;
+const int HUSKY_PWR = 18, RADAR_RX = 34, RADAR_TX = 19;
+const int JACK_CH = 0, CLIFF_R_CH = 1, CLIFF_F_CH = 2, USBC_CH = 3;
+const uint8_t INA_ADDR = 0x40, MUX_ADDR = 0x70, LTC_ADDR = 0x64;
 
 TwoWire bus2 = TwoWire(1);
+HardwareSerial radar(1);
 uint32_t rxBad = 0;             // bad frames from the Pi
 uint32_t quietUntil = 0;        // millis() when quiet mode lapses; 0 = full rate
 const uint32_t QUIET_HOLD_MS = 15000;
 Adafruit_ADS1115 ads;
 VL53L1X tofHead, tofFront, tofRear;
 U8G2_SH1106_128X64_NONAME_F_HW_I2C oled(U8G2_R0, U8X8_PIN_NONE);
-bool adsOk, headOk, frontOk, rearOk, oledOk, huskyOk, inaOk;
+bool adsOk, headOk, frontOk, rearOk, oledOk, huskyOk, inaChgOk, inaBatOk, muxOk, ltcOk;
+bool huskyPower = true;
 // Up here, before any function: Arduino puts its generated prototypes above the first one.
 struct HlFrame { uint8_t cmd, len; uint8_t d[32]; };   // one HuskyLens frame
 
-
 // ---- encoders: full quadrature decode on every edge of A and B
 struct Enc { int a, b; volatile int32_t count; volatile uint8_t state; volatile uint32_t bad; };
-Enc encL = {25, 26, 0, 0, 0}, encR = {32, 33, 0, 0, 0};   // spin-tested 2026-11-07
+Enc encL = {26, 25, 0, 0, 0}, encR = {32, 33, 0, 0, 0};   // left A/B swapped 2026-11-29 (rewired)
 const int8_t QDEC[16] = {0, +1, -1, 2, -1, 0, 2, +1, +1, 2, 0, -1, 2, -1, +1, 0};
 // (down here, after the structs, because Arduino puts its prototypes above the first function)
 bool quiet() { return quietUntil && (int32_t)(quietUntil - millis()) > 0; }
@@ -100,24 +119,23 @@ void encBegin(Enc &e, void (*isr)()) {
   attachInterrupt(e.a, isr, CHANGE); attachInterrupt(e.b, isr, CHANGE);
 }
 
-// ---- ADC: its own task, so the cliff is sampled steadily whatever the main loop does.
-// Cliff on every conversion; every 8th conversion goes to battery / current / spare in turn.
-volatile int32_t cliffMv = -1, battMv = -1, acsMv = -1, spareMv = -1;
-volatile uint32_t cliffAt = 0, battAt = 0, acsAt = 0, spareAt = 0;   // millis() of each reading
+// ---- ADC: its own task, so both cliffs are sampled steadily whatever the main loop does.
+// Front and rear cliff take turns; every 8th conversion reads the DC jack / USB-C pin.
+volatile int32_t adcMv[4] = {-1, -1, -1, -1};
+volatile uint32_t adcAt[4] = {0, 0, 0, 0};       // millis() of each reading
 // A reading older than this is reported as -1 (none), never as the last good value:
 // a stalled ADC must not keep telling the Pi the floor is there.
 const uint32_t CLIFF_FRESH_MS = 50, ANALOG_FRESH_MS = 2000;
-int32_t fresh(int32_t mv, uint32_t at, uint32_t limit) { return at && millis() - at <= limit ? mv : -1; }
+int32_t fresh(int ch, uint32_t limit) { uint32_t at = adcAt[ch]; return at && millis() - at <= limit ? adcMv[ch] : -1; }
 void adcTask(void *) {
   uint32_t n = 0;
   for (;;) {
-    int ch = CLIFF_CH;
-    if (++n % 8 == 0) { static int k = 0; const int other[3] = {BATT_CH, ACS_CH, SPARE_CH}; ch = other[k]; k = (k + 1) % 3; }
+    n++;
+    int ch = (n & 1) ? CLIFF_F_CH : CLIFF_R_CH;
+    if (n % 8 == 0) ch = (n % 16 == 0) ? USBC_CH : JACK_CH;
     int16_t raw = ads.readADC_SingleEnded(ch);
-    int32_t mv = lroundf(ads.computeVolts(raw) * 1000.0f);
-    uint32_t t = millis();
-    if (ch == CLIFF_CH) { cliffMv = mv; cliffAt = t; } else if (ch == BATT_CH) { battMv = mv; battAt = t; }
-    else if (ch == ACS_CH) { acsMv = mv; acsAt = t; } else { spareMv = mv; spareAt = t; }
+    adcMv[ch] = lroundf(ads.computeVolts(raw) * 1000.0f);
+    adcAt[ch] = millis();
     vTaskDelay(1);
   }
 }
@@ -132,24 +150,45 @@ void sendFrame(const char *body) {
   Serial.write((const uint8_t *)txBuf, n);
 }
 
-// ---- INA219: read its registers directly. Power-on config 0x399F suits the stock 0.1 ohm
-// shunt: 32 V bus range, +-320 mV shunt range (+-3.2 A), 12-bit, continuous. No calibration
-// register needed: the Pi turns shunt volts into amps.
-const uint8_t INA_ADDR = 0x40;
-bool inaRead(uint8_t reg, int16_t &value) {
-  Wire.beginTransmission(INA_ADDR); Wire.write(reg);
-  if (Wire.endTransmission(false) != 0) return false;
-  if (Wire.requestFrom(INA_ADDR, (uint8_t)2) != 2) return false;
-  value = (int16_t)(Wire.read() << 8 | Wire.read());
+// ---- INA219s: registers read directly. Shunt register = 10 uV per step at any gain;
+// bus register = 4 mV per step, unsigned (0-32 V).
+//   charger (bus 2, R100): 0x399F = 32 V, +-320 mV (+-3.2 A), 12-bit, continuous.
+//   battery (bus 1, R005): 0x29E7 = 32 V, +-80 mV (+-16 A), bus 12-bit, shunt 16-sample
+//                          average (8.5 ms), continuous.
+bool present(TwoWire &w, uint8_t a) { w.beginTransmission(a); return w.endTransmission() == 0; }
+bool inaRead(TwoWire &w, uint8_t reg, int16_t &value) {
+  w.beginTransmission(INA_ADDR); w.write(reg);
+  if (w.endTransmission(false) != 0) return false;
+  if (w.requestFrom(INA_ADDR, (uint8_t)2) != 2) return false;
+  value = (int16_t)(w.read() << 8 | w.read());
   return true;
 }
-bool inaBegin() {
-  Wire.beginTransmission(INA_ADDR); Wire.write(0x00); Wire.write(0x39); Wire.write(0x9F);
-  return Wire.endTransmission() == 0;
+bool inaBegin(TwoWire &w, uint16_t config) {
+  w.beginTransmission(INA_ADDR); w.write(0x00); w.write(config >> 8); w.write(config & 0xFF);
+  return w.endTransmission() == 0;
+}
+// Battery coulomb counting: the shunt voltage summed every 20 ms (uV x ms, 64-bit).
+int64_t batIntUvMs = 0;
+int32_t batShuntUv = 0, batBusMv = 0;
+uint32_t batLastAt = 0;
+void batSample() {
+  int16_t shunt, bus;
+  if (!inaBatOk || !inaRead(Wire, 0x01, shunt) || !inaRead(Wire, 0x02, bus)) return;
+  uint32_t now = millis();
+  batShuntUv = (int32_t)shunt * 10;
+  batBusMv = ((uint16_t)bus >> 3) * 4;
+  if (batLastAt) batIntUvMs += (int64_t)batShuntUv * (int32_t)(now - batLastAt);
+  batLastAt = now;
+}
+
+// ---- PCA9548A: the HuskyLens sits on channel 0; it is selected only while we talk to it,
+// so a powered-off HuskyLens can never hold bus 2 down.
+bool muxSelect(uint8_t mask) {
+  if (!muxOk) return true;      // no mux: HuskyLens straight on bus 2
+  bus2.beginTransmission(MUX_ADDR); bus2.write(mask); return bus2.endTransmission() == 0;
 }
 
 // ---- ToF
-bool present(TwoWire &w, uint8_t a) { w.beginTransmission(a); return w.endTransmission() == 0; }
 bool tofStart(VL53L1X &t, TwoWire &w, uint8_t newAddr) {
   // A fresh driver object: after setAddress() the old one keeps talking to 0x30/0x31, but a
   // sensor that was reset (XSHUT, brown-out) is back at 0x29, so a restart could never work.
@@ -175,7 +214,6 @@ void tofPoll(VL53L1X &t, bool ok, char id, uint32_t &at, uint32_t &sentAt) {
   snprintf(b, sizeof(b), "T,%c,%u,%u", id, mm, t.timeoutOccurred() ? 254 : (unsigned)t.ranging_data.range_status);
   sendFrame(b);
 }
-
 // Front and rear share bus 2 and both boot at 0x29: hold both off, then wake and
 // re-address them one at a time (XSHUT released = the module's pull-up turns it on).
 void startBumpers() {
@@ -193,9 +231,39 @@ void startHead() {
   headAt = millis();
 }
 
-// ---- HuskyLens (bus 2, 0x32), DFRobot's binary protocol. Frame: 55 AA 11 <len> <cmd> <data>
-// <sum>, sum = low byte of the sum of every byte before it; values are little-endian int16.
-// Over I2C it is read as a byte stream, 16 bytes per read, as DFRobot's own library does.
+// ---- HLK-LD2450 radar: AA FF 03 00 + 3 x 8 bytes + 55 CC (30 bytes) per frame
+uint8_t rbuf[30]; int rlen = 0;
+uint32_t radarFrames = 0, radarAt = 0;
+int16_t rx_[3], ry_[3], rv_[3];
+bool radarNew = false;
+int16_t ldVal(uint16_t raw) { return (raw & 0x8000) ? (int16_t)(raw & 0x7FFF) : -(int16_t)raw; }
+void pollRadar() {
+  while (radar.available()) {
+    uint8_t b = radar.read();
+    if (rlen < 4) {
+      static const uint8_t head[4] = {0xAA, 0xFF, 0x03, 0x00};
+      if (b == head[rlen]) rbuf[rlen++] = b; else rlen = (b == 0xAA) ? 1 : 0;
+      continue;
+    }
+    rbuf[rlen++] = b;
+    if (rlen == 30) {
+      if (rbuf[28] == 0x55 && rbuf[29] == 0xCC) {
+        for (int i = 0; i < 3; i++) {
+          const uint8_t *p = rbuf + 4 + i * 8;
+          rx_[i] = ldVal(p[0] | (p[1] << 8));
+          ry_[i] = ldVal(p[2] | (p[3] << 8));
+          rv_[i] = ldVal(p[4] | (p[5] << 8));
+        }
+        radarFrames++; radarAt = millis(); radarNew = true;
+      }
+      rlen = 0;
+    }
+  }
+}
+
+// ---- HuskyLens (bus 2 via mux channel 0, 0x32), DFRobot's binary protocol. Frame:
+// 55 AA 11 <len> <cmd> <data> <sum>, sum = low byte of the sum of every byte before it;
+// values are little-endian int16. Read as a byte stream, 16 bytes per read.
 const uint8_t HL_ADDR = 0x32, HL_REQ = 0x20, HL_INFO = 0x29, HL_BLOCK = 0x2A, HL_ARROW = 0x2B,
               HL_KNOCK = 0x2C, HL_ALGO = 0x2D, HL_OK = 0x2E, HL_NAME = 0x2F, HL_LEARN = 0x36,
               HL_FORGET = 0x37;
@@ -246,15 +314,19 @@ bool hlRead(HlFrame &f, uint32_t deadline) {
   }
 }
 bool huskyKnock() {
-  if (!hlSend(HL_KNOCK)) return false;
-  delay(5);
-  HlFrame f;
-  uint32_t deadline = millis() + 30;
-  while (hlRead(f, deadline)) if (f.cmd == HL_OK) return true;
-  return false;
+  if (!huskyPower || !muxSelect(0x01)) return false;
+  bool ok = false;
+  if (hlSend(HL_KNOCK)) {
+    delay(5);
+    HlFrame f;
+    uint32_t deadline = millis() + 30;
+    while (hlRead(f, deadline)) if (f.cmd == HL_OK) { ok = true; break; }
+  }
+  muxSelect(0x00);
+  return ok;
 }
 // One request -> "$H,..." in out. False if the HuskyLens did not answer properly.
-bool huskyPoll(char *out, size_t cap) {
+bool huskyPollRaw(char *out, size_t cap) {
   if (!hlSend(HL_REQ)) return false;
   uint32_t deadline = millis() + 40;
   HlFrame f;
@@ -274,31 +346,45 @@ bool huskyPoll(char *out, size_t cap) {
   }
   return true;
 }
+bool huskyPoll(char *out, size_t cap) {
+  if (!huskyPower || !muxSelect(0x01)) return false;
+  bool ok = huskyPollRaw(out, cap);
+  muxSelect(0x00);
+  return ok;
+}
 void huskyCommand(char *body) {
   uint8_t d[24];
+  if (!huskyPower || !muxSelect(0x01)) return;
   if (body[0] == 'K' && body[1] == ',') {
     int algo = atoi(body + 2);
-    if (algo < 0 || algo > 6) { rxBad++; return; }
-    d[0] = algo; d[1] = 0;
-    if (hlSend(HL_ALGO, d, 2)) hlAlgo = algo;
+    if (algo < 0 || algo > 6) rxBad++;
+    else { d[0] = algo; d[1] = 0; if (hlSend(HL_ALGO, d, 2)) hlAlgo = algo; }
   } else if (body[0] == 'L' && body[1] == ',') {
     int id = atoi(body + 2);
-    if (id < 1 || id > 255) { rxBad++; return; }
-    d[0] = id; d[1] = 0;
-    hlSend(HL_LEARN, d, 2);
+    if (id < 1 || id > 255) rxBad++;
+    else { d[0] = id; d[1] = 0; hlSend(HL_LEARN, d, 2); }
   } else if (body[0] == 'F' && body[1] == 0) {
     hlSend(HL_FORGET);
   } else if (body[0] == 'N' && body[1] == ',') {
     int id = atoi(body + 2);
     char *name = strchr(body + 2, ',');
-    if (id < 1 || id > 255 || !name) { rxBad++; return; }
-    name++;
-    int n = strlen(name);
-    if (n > 20) n = 20;
-    d[0] = id; d[1] = n + 1;
-    memcpy(d + 2, name, n); d[2 + n] = 0;
-    hlSend(HL_NAME, d, n + 3);
+    if (id < 1 || id > 255 || !name) rxBad++;
+    else {
+      name++;
+      int n = strlen(name);
+      if (n > 20) n = 20;
+      d[0] = id; d[1] = n + 1;
+      memcpy(d + 2, name, n); d[2 + n] = 0;
+      hlSend(HL_NAME, d, n + 3);
+    }
   }
+  muxSelect(0x00);
+}
+void setHuskyPower(bool on) {
+  if (!on) muxSelect(0x00);     // channel 0 off before the power goes
+  huskyPower = on;
+  digitalWrite(HUSKY_PWR, on ? HIGH : LOW);
+  if (!on) huskyOk = false;
 }
 
 // ---- commands from the Pi
@@ -323,6 +409,8 @@ void handleLine(char *s) {
     oled.updateDisplayArea(0, page, 16, 1);
   } else if (body[0] == 'O' && body[1] == ',' && oledOk) {
     oled.setPowerSave(body[2] == '0');
+  } else if (body[0] == 'U' && body[1] == ',') {
+    setHuskyPower(body[2] == '1');
   } else if (body[0] == 'Z' && body[1] == ',') {
     quietUntil = body[2] == '1' ? (millis() + QUIET_HOLD_MS) | 1 : 0;
   } else if (strchr("KLFN", body[0]) && (body[1] == ',' || body[1] == 0)) {
@@ -341,10 +429,13 @@ void setup() {
   Serial.begin(115200);
   Serial2.setRxBufferSize(1024);
   Serial2.begin(LINK_BAUD, SERIAL_8N1, LINK_RX, LINK_TX);
-  pinMode(XSHUT_F, OUTPUT); digitalWrite(XSHUT_F, LOW);   // both bumper ToFs off until addressed
+  radar.setRxBufferSize(2048);
+  radar.begin(256000, SERIAL_8N1, RADAR_RX, RADAR_TX);
+  pinMode(HUSKY_PWR, OUTPUT); digitalWrite(HUSKY_PWR, HIGH);   // HuskyLens on
+  pinMode(XSHUT_F, OUTPUT); digitalWrite(XSHUT_F, LOW);        // both bumper ToFs off until addressed
   pinMode(XSHUT_R, OUTPUT); digitalWrite(XSHUT_R, LOW);
-  Wire.begin(21, 22, 400000);
-  bus2.begin(16, 17, 100000);
+  Wire.begin(21, 22, 100000);   Wire.setTimeOut(20);
+  bus2.begin(16, 27, 100000);   bus2.setTimeOut(20);
   encBegin(encL, isrL);
   encBegin(encR, isrR);
   delay(1500);   // HuskyLens boot
@@ -353,10 +444,14 @@ void setup() {
   if (adsOk) { ads.setGain(GAIN_ONE); ads.setDataRate(RATE_ADS1115_860SPS); }
   startHead();
   startBumpers();
-  inaOk = inaBegin();
+  inaChgOk = inaBegin(bus2, 0x399F);
+  inaBatOk = inaBegin(Wire, 0x29E7);
+  muxOk = present(bus2, MUX_ADDR);
+  muxSelect(0x00);
+  ltcOk = present(bus2, LTC_ADDR);
   oledOk = present(Wire, 0x3C);
   if (oledOk) {
-    oled.setBusClock(400000);
+    oled.setBusClock(100000);
     oled.begin();
     oled.setFlipMode(1);                       // panel is mounted upside down: the Pi sends it upright
     oled.clearBuffer();
@@ -368,43 +463,57 @@ void setup() {
   huskyOk = huskyKnock();
   if (adsOk) xTaskCreatePinnedToCore(adcTask, "adc", 4096, nullptr, 2, nullptr, 0);
   enableLoopWDT();   // the main loop stalls for 5 s -> the board restarts
-  Serial.printf("# WALL-E sensor board fw %d: ADS %d head %d front %d rear %d OLED %d Husky %d INA219 %d\n",
-                FW_VERSION, adsOk, headOk, frontOk, rearOk, oledOk, huskyOk, inaOk);
+  Serial.printf("# WALL-E sensor board fw %d: ADS %d head %d front %d rear %d OLED %d Husky %d "
+                "INA chg %d bat %d mux %d LTC %d\n", FW_VERSION, adsOk, headOk, frontOk, rearOk,
+                oledOk, huskyOk, inaChgOk, inaBatOk, muxOk, ltcOk);
 }
 
 void loop() {
-  static uint32_t lastS = 0, lastA = 0, lastI = 0;
+  static uint32_t lastS = 0, lastA = 0, lastI = 0, lastP = 0, lastB = 0, lastBs = 0, lastR = 0;
   uint32_t now = millis();
-  char b[96];
+  char b[128];
   pollRx();
+  pollRadar();
   bool q = quiet();
   if (now - lastS >= (q ? 250u : 10u)) {
     lastS = now;
-    snprintf(b, sizeof(b), "S,%lu,%ld,%ld,%ld", (unsigned long)now, (long)encL.count, (long)encR.count,
-             (long)fresh(cliffMv, cliffAt, CLIFF_FRESH_MS));
+    snprintf(b, sizeof(b), "S,%lu,%ld,%ld,%ld,%ld", (unsigned long)now, (long)encL.count, (long)encR.count,
+             (long)fresh(CLIFF_F_CH, CLIFF_FRESH_MS), (long)fresh(CLIFF_R_CH, CLIFF_FRESH_MS));
     sendFrame(b);
   }
   tofPoll(tofHead, headOk, 'h', headAt, headSent);
   tofPoll(tofFront, frontOk, 'f', frontAt, frontSent);
   tofPoll(tofRear, rearOk, 'r', rearAt, rearSent);
-  static uint32_t lastP = 0;
-  if (inaOk && now - lastP >= (q ? 500u : 100u)) {
+  if (now - lastBs >= 20) { lastBs = now; batSample(); }          // coulomb counting, 50 Hz
+  if (inaBatOk && now - lastB >= (q ? 500u : 100u)) {
+    lastB = now;
+    snprintf(b, sizeof(b), "B,%ld,%ld,%lld", (long)batShuntUv, (long)batBusMv, (long long)(batIntUvMs / 1000));
+    sendFrame(b);
+  }
+  if (inaChgOk && now - lastP >= (q ? 500u : 100u)) {
     lastP = now;
     int16_t shunt, bus;
-    if (inaRead(0x01, shunt) && inaRead(0x02, bus)) {
-      snprintf(b, sizeof(b), "P,%ld,%ld", (long)shunt * 10, (long)((bus >> 3) * 4));
+    if (inaRead(bus2, 0x01, shunt) && inaRead(bus2, 0x02, bus)) {
+      snprintf(b, sizeof(b), "P,%ld,%ld", (long)shunt * 10, (long)(((uint16_t)bus >> 3) * 4));
       sendFrame(b);
     }
   }
   if (now - lastA >= (q ? 1000u : 250u)) {
     lastA = now;
-    snprintf(b, sizeof(b), "A,%ld,%ld,%ld", (long)fresh(battMv, battAt, ANALOG_FRESH_MS),
-             (long)fresh(acsMv, acsAt, ANALOG_FRESH_MS), (long)fresh(spareMv, spareAt, ANALOG_FRESH_MS));
+    snprintf(b, sizeof(b), "A,%ld,%ld,%ld,%ld", (long)fresh(JACK_CH, ANALOG_FRESH_MS),
+             (long)fresh(CLIFF_R_CH, ANALOG_FRESH_MS), (long)fresh(CLIFF_F_CH, ANALOG_FRESH_MS),
+             (long)fresh(USBC_CH, ANALOG_FRESH_MS));
+    sendFrame(b);
+  }
+  if (radarNew && now - lastR >= (q ? 1000u : 100u)) {
+    lastR = now; radarNew = false;
+    snprintf(b, sizeof(b), "R,%d,%d,%d,%d,%d,%d,%d,%d,%d", rx_[0], ry_[0], rv_[0], rx_[1], ry_[1], rv_[1],
+             rx_[2], ry_[2], rv_[2]);
     sendFrame(b);
   }
   // HuskyLens: results ~10 Hz while it answers; when it stops, knock once a second.
   static uint32_t lastH = 0;
-  if (now - lastH >= (huskyOk && !q ? 100u : 1000u)) {
+  if (huskyPower && now - lastH >= (huskyOk && !q ? 100u : 1000u)) {
     lastH = now;
     static char hb[260];
     if (huskyOk) {
@@ -420,11 +529,20 @@ void loop() {
     bool headLive = headOk && now - headAt < TOF_SILENT_MS;
     bool frontLive = frontOk && now - frontAt < TOF_SILENT_MS;
     bool rearLive = rearOk && now - rearAt < TOF_SILENT_MS;
-    if (!inaOk) inaOk = inaBegin();       // plugged in later
-    int flags = adsOk | headLive << 1 | frontLive << 2 | rearLive << 3 | oledOk << 4 | huskyOk << 5 | inaOk << 6;
-    snprintf(b, sizeof(b), "I,%d,%lu,%d,%lu,%lu,%lu,%lu,%d", FW_VERSION, (unsigned long)(now / 1000), flags,
+    bool radarLive = radarAt && now - radarAt < 2000;
+    // devices plugged in (or back) later
+    if (!inaChgOk) inaChgOk = inaBegin(bus2, 0x399F);
+    if (!inaBatOk) inaBatOk = inaBegin(Wire, 0x29E7);
+    if (!muxOk) { muxOk = present(bus2, MUX_ADDR); if (muxOk) muxSelect(0x00); }
+    ltcOk = present(bus2, LTC_ADDR);
+    int16_t dummy;
+    if (inaBatOk && !inaRead(Wire, 0x02, dummy)) inaBatOk = false;
+    if (inaChgOk && !inaRead(bus2, 0x02, dummy)) inaChgOk = false;
+    int flags = adsOk | headLive << 1 | frontLive << 2 | rearLive << 3 | oledOk << 4 | huskyOk << 5 |
+                inaChgOk << 6 | inaBatOk << 7 | muxOk << 8 | ltcOk << 9 | radarLive << 10 | huskyPower << 11;
+    snprintf(b, sizeof(b), "I,%d,%lu,%d,%lu,%lu,%lu,%lu,%d,%lu", FW_VERSION, (unsigned long)(now / 1000), flags,
              (unsigned long)encL.bad, (unsigned long)encR.bad, (unsigned long)rxBad, (unsigned long)tofRestarts,
-             q ? 1 : 0);
+             q ? 1 : 0, (unsigned long)radarFrames);
     sendFrame(b);
   }
   // A silent ToF (or one that failed at boot) is set up again: every 3 s for the first

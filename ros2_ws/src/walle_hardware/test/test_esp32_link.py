@@ -33,7 +33,22 @@ def test_parser_events():
     assert kind == "info" and info.uptime_s == 42 and info.bad_right == 3
     assert info.devices == {"ads": True, "tof_head": True, "tof_front": True,
                             "tof_rear": True, "oled": False, "huskylens": True,
-                            "ina219": False}
+                            "ina219": False, "ina219_battery": False, "mux": False,
+                            "ltc2944": False, "radar": False, "husky_power": False}
+
+
+def test_fw8_frames():
+    p = Parser()
+    kind, s = p.feed(encode("S,100,1,2,1080,1246").decode())
+    assert kind == "sample" and abs(s.cliff_v - 1.08) < 1e-9 and abs(s.cliff_rear_v - 1.246) < 1e-9
+    kind, s = p.feed(encode("S,110,1,2,1080,-1").decode())
+    assert s.cliff_rear_v is None
+    assert p.feed(encode("A,70,1256,1078,-1").decode()) == ("analog", {0: 0.07, 1: 1.256, 2: 1.078, 3: None})
+    assert p.feed(encode("B,-1750,19936,-11847").decode()) == ("battery", (-0.00175, 19.936, -0.011847))
+    assert p.feed(encode("R,-9,255,0,0,0,0,120,-800,5").decode()) == ("radar", [(-9, 255, 0), (120, -800, 5)])
+    _, info = p.feed(encode("I,8,8,3583,0,0,3,0,0,93").decode())
+    assert info.firmware == 8 and info.radar_frames == 93
+    assert info.devices["ina219_battery"] and info.devices["radar"] and not info.devices["ltc2944"]
 
 
 def test_charger_frame():

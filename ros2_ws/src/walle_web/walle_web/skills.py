@@ -52,6 +52,8 @@ REFUSED_S = 0.4
 # HuskyLens: 320x240 picture, about 5 px per degree (~64 deg across).
 HUSKY_W, HUSKY_H = 320, 240
 HUSKY_PX_PER_DEG = 5.0
+RADAR_MATCH_DEG = 12.0      # a HuskyLens face within this of a radar target is that person
+RADAR_STALE_S = 2.0
 HUSKY_MODES = ("face", "tracking", "objects", "line", "colour", "tag", "classify")
 HUSKY_CENTRE_PX = 60            # this close to the middle counts as "in the middle"
 LED_MODES = ("off", "solid", "breathe", "flowing", "police", "rainbow")
@@ -106,7 +108,54 @@ class SkillsMixin:
                          for side in ("front", "rear")}
         cliff = telemetry.get("cliff") or {}
         out["cliff_ahead"] = bool(cliff.get("detected")) and bool(cliff.get("healthy"))
+        radar = self._radar_people()
+        if radar is not None:
+            out["people_radar"] = radar
         return out
+
+    # -- people: HLK-LD2450 radar (where) + HuskyLens camera (who) ---------------------
+    def _radar_people(self) -> list[dict] | None:
+        """People the radar sees now, nearest first, robot frame (bearing + left), or None
+        when the radar is not reporting. It sees moving people best, out to ~6 m, in a
+        cone about 60 deg either side of straight ahead."""
+        radar = self.node_status("esp32").get("radar") or {}
+        age = radar.get("age_s")
+        if age is None or age > RADAR_STALE_S:
+            return None
+        people = [{"distance_m": t["distance_m"], "bearing_deg": round(t["bearing_deg"]),
+                   "moving": abs(t.get("speed_mps") or 0.0) > 0.05}
+                  for t in radar.get("targets") or []]
+        return sorted(people, key=lambda p: p["distance_m"])
+
+    def find_people(self, identify: bool = True) -> dict:
+        """Radar finds where people are; with identify, the camera head turns to each
+        one (within its +-90 deg pan) and the HuskyLens says who it is."""
+        self._settle()
+        people = self._radar_people()
+        if people is None:
+            return {"status": "error", "message": "radar not reporting (LD2450 on the ESP32)"}
+        if not people:
+            return {"status": "ok", "people": [], "note": "the radar sees nobody (it can miss "
+                    "people who stay completely still; who_is_there checks the camera view)"}
+        if identify:
+            start_pan, start_tilt = self._head_angles()
+            for person in people[:3]:
+                if abs(person["bearing_deg"]) > 90:
+                    person["who"] = "behind the head's reach -- turn the robot to see"
+                    continue
+                self.look(person["bearing_deg"], 10.0)
+                time.sleep(0.8)                         # HuskyLens needs a few frames
+                view = self._husky_now(wait_s=1.0)
+                blocks = [o for o in view.get("objects") or [] if o.get("kind") == "block"]
+                if not blocks:
+                    person["who"] = "nobody recognisable in the camera view"
+                    continue
+                best = min(blocks, key=lambda o: abs(o["x"] - HUSKY_W / 2))
+                person["who"] = self._husky_label(best)
+            self.look(start_pan, start_tilt)
+        return {"status": "ok", "people": people,
+                "note": "bearing from the robot's nose, + left. 'who' comes from the HuskyLens "
+                        "in its current mode (face mode names learned faces)."}
 
     def _path_table(self, points, geometry: dict) -> dict:
         right, left = geometry["lock_deg"]
@@ -385,17 +434,28 @@ class SkillsMixin:
                 "size_pct_of_picture": round(100.0 * obj["w"] * obj["h"] / (HUSKY_W * HUSKY_H), 1),
             })
         track = view.get("track") or {}
+        radar = self._radar_people()
+        if radar is not None:
+            for person in radar:        # put names to radar targets the camera also sees
+                match = [s for s in seen if "who" in s
+                         and abs(s["bearing_deg"] - person["bearing_deg"]) <= RADAR_MATCH_DEG]
+                if match:
+                    person["who"] = match[0]["who"]
         return {
             "status": "ok", "mode": view.get("mode"), "mode_ready": bool(view.get("applied")),
+            "radar_people": radar if radar is not None else "radar not reporting",
             "seen": seen, "known_names": view.get("names") or {},
             "learned_count": view.get("learned", 0),
             "head_pan_tilt_deg": [round(head_pan), round(head_tilt)],
             "head_distance_cm": view.get("head_cm"),
             "tracking": {"target": track.get("target"), "name": track.get("name") or "",
-                         "state": track.get("state", "off")},
+                         "state": track.get("state", "off"),
+                         "distance_cm": track.get("distance_cm"),
+                         "distance_source": track.get("distance_source")},
             "note": ("bearing is from the robot's nose, + left. head_distance_cm is the head "
-                     "ToF: the distance to whatever is in the MIDDLE of the picture -- track "
-                     "someone first to measure how far away they are."),
+                     "ToF: the distance to whatever is in the MIDDLE of the picture. While you "
+                     "track someone, tracking.distance_cm is THEIR distance (head ToF close up, "
+                     "the human radar further away or off-centre) -- use that one."),
         }
 
     def husky_mode(self, mode: str) -> dict:
@@ -472,9 +532,13 @@ class SkillsMixin:
         time.sleep(2.0)                     # give the head a moment to centre
         status = self.node_status("husky_track")
         return {"status": "ok", "tracking": label, "state": status.get("state"),
-                "head_distance_cm": status.get("head_cm"),
-                "note": "state 'centred' means head_distance_cm is their distance; "
-                        "'lost' means not in view (the head holds still)"}
+                "distance_cm": status.get("distance_cm"),
+                "distance_source": status.get("distance_source"),
+                "bearing_deg": status.get("bearing_deg"),
+                "note": "distance_cm is their distance: the head ToF while they are centred "
+                        "and close, else the human radar matched to them. State 'radar' means "
+                        "the face is out of view and the head is following them by radar; "
+                        "'lost' means neither camera nor radar has them."}
 
     def lights(self, mode: str, r: float = 0, g: float = 0, b: float = 0) -> dict:
         mode = str(mode).lower().strip()

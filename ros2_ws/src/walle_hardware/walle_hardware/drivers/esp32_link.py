@@ -40,7 +40,9 @@ from dataclasses import dataclass, field
 
 log = logging.getLogger(__name__)
 
-FLAG_NAMES = ("ads", "tof_head", "tof_front", "tof_rear", "oled", "huskylens", "ina219")
+# fw 8: bit 6 "ina219" is the charger INA219 (name kept for older readers)
+FLAG_NAMES = ("ads", "tof_head", "tof_front", "tof_rear", "oled", "huskylens", "ina219",
+              "ina219_battery", "mux", "ltc2944", "radar", "husky_power")
 TOF_IDS = {"h": "head", "f": "front", "r": "rear"}
 TOF_TIMEOUT = 254
 
@@ -80,7 +82,8 @@ class Sample:
     ms: int
     left: int
     right: int
-    cliff_v: float | None
+    cliff_v: float | None             # front cliff (ADS A2)
+    cliff_rear_v: float | None = None  # rear cliff (ADS A1), fw 8
 
 
 @dataclass
@@ -93,6 +96,7 @@ class Info:
     rx_bad: int = 0
     tof_restarts: int = 0
     quiet: bool = False
+    radar_frames: int = 0
 
 
 HUSKY_MODES = ("face", "tracking", "objects", "line", "colour", "tag", "classify")
@@ -147,8 +151,9 @@ class Parser:
 
     def _event(self, f: list[str]):
         kind = f[0]
-        if kind == "S" and len(f) == 5:
+        if kind == "S" and len(f) in (5, 6):
             ms, left, right, cliff = int(f[1]), int(f[2]), int(f[3]), int(f[4])
+            rear = int(f[5]) if len(f) == 6 else -1
             if self.raw is not None and self.last_ms is not None and ms < self.last_ms:
                 # The ESP32 restarted: carry on from where the counts were.
                 self.offset[0] += self.raw[0]
@@ -157,24 +162,34 @@ class Parser:
             self.raw = (left, right)
             self.last_ms = ms
             return "sample", Sample(ms, left + self.offset[0], right + self.offset[1],
-                                    None if cliff < 0 else cliff / 1000.0)
+                                    None if cliff < 0 else cliff / 1000.0,
+                                    None if rear < 0 else rear / 1000.0)
         if kind == "T" and len(f) == 4 and f[1] in TOF_IDS:
             return "tof", (TOF_IDS[f[1]], int(f[2]), int(f[3]))
-        if kind == "A" and len(f) == 4:
+        if kind == "A" and len(f) == 4:            # fw <= 7: A0, A1, A3
             volts = [None if int(v) < 0 else int(v) / 1000.0 for v in f[1:]]
             return "analog", {0: volts[0], 1: volts[1], 3: volts[2]}
+        if kind == "A" and len(f) == 5:            # fw 8: A0..A3
+            return "analog", {ch: None if int(v) < 0 else int(v) / 1000.0
+                              for ch, v in enumerate(f[1:])}
         if kind == "P" and len(f) == 3:
             return "charger", (int(f[1]) / 1e6, int(f[2]) / 1000.0)    # shunt V, bus V
+        if kind == "B" and len(f) == 4:            # fw 8: battery INA219, raw as wired
+            return "battery", (int(f[1]) / 1e6, int(f[2]) / 1000.0, int(f[3]) / 1e6)  # V, V, V*s
+        if kind == "R" and len(f) == 10:           # fw 8: LD2450, up to 3 targets
+            values = [int(v) for v in f[1:]]
+            return "radar", [tuple(values[i:i + 3]) for i in range(0, 9, 3)
+                             if values[i] or values[i + 1]]
         if kind == "H" and len(f) >= 5 and len(f) == 5 + 6 * int(f[4]):
             objects = [HuskyObject("block" if f[i] == "b" else "arrow", *map(int, f[i + 1:i + 6]))
                        for i in range(5, len(f), 6)]
             return "husky", Husky(int(f[1]), int(f[2]), int(f[3]), objects)
-        if kind == "I" and len(f) in (7, 8, 9):
+        if kind == "I" and len(f) in (7, 8, 9, 10):
             flags = int(f[3])
             return "info", Info(int(f[1]), int(f[2]),
                                 {name: bool(flags >> bit & 1) for bit, name in enumerate(FLAG_NAMES)},
                                 int(f[4]), int(f[5]), int(f[6]), int(f[7]) if len(f) >= 8 else 0,
-                                len(f) == 9 and f[8] == "1")
+                                len(f) >= 9 and f[8] == "1", int(f[9]) if len(f) >= 10 else 0)
         return None
 
 
