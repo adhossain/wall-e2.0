@@ -161,7 +161,7 @@ power:
       jack_ratio: 30.6             # DC jack (green BMS C+): 578k / 19.5k as built
       usbc_channel: 3
       usbc_ratio: 7.8              # USB-C input: 102k / 15k as built
-      plugged_v: 15.0
+      plugged_v: 4.5               # USB-C PD may give 5, 9, 12, 15 or 20 V
     cliff:
       enabled: true
       channel: 2
@@ -193,8 +193,10 @@ esp32:
       sign: 1.0                    # as wired: discharging reads negative = "out of the battery"
       offset_a: 0.0                # REDO: reading with the robot switched off
     radar:                         # HLK-LD2450, on the camera head (Nov 2026)
-      x_m: 0.10                    # REDO: the head's pan axis, ahead of base_link
+      x_m: 0.185                   # measured 2026-11-30: rear axle -> pan servo axis
+      arm_m: 0.08                  # measured 2026-11-30: radar 8 cm ahead of the pan axis, turns with the head
       yaw_deg: 0.0                 # extra mount angle relative to the cameras
+      flip_x: true                 # measured 2026-11-30: a person on the left read +x on this mounting
       max_m: 6.0
       on_head: true                # live head pan/tilt applied from /joint_states
       pan_offset_deg: 0.0          # head pan reading when it looks straight ahead

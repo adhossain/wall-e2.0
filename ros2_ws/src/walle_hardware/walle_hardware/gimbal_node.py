@@ -347,9 +347,11 @@ class GimbalNode(Node):
         joints = JointState()
         joints.header.stamp = self.get_clock().now().to_msg()
         joints.name = ["pan_joint", "tilt_joint"]
-        # Joint zero is the servo's 90 deg; the direction sign makes positive
-        # pan look left and positive tilt look down, as the URDF expects.
-        joints.position = [math.radians((a.angle - 90.0) * -a.direction)
+        # Joint zero is the HOME pose (looking straight ahead, trimmed and saved
+        # with save_home), so radar and camera bearings need no offset of their
+        # own. The direction sign makes positive pan look left and positive tilt
+        # look down, as the URDF expects.
+        joints.position = [math.radians((a.angle - a.home) * -a.direction)
                            for a in (self.axes["pan"], self.axes["tilt"])]
         self.joint_pub.publish(joints)
 

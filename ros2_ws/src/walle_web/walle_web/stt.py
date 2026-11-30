@@ -139,8 +139,24 @@ def transcribe(pcm: bytes, rate: int = 16000) -> str:
     return text
 
 
+_check_cache: tuple[float, tuple[bool, str]] | None = None
+CHECK_CACHE_S = 120.0
+
+
 def check() -> tuple[bool, str]:
-    """For the health list: does the model answer? A real (tiny) request: a retired
+    """For the health list, cached for CHECK_CACHE_S: the device check can refresh
+    every 2 s, and each real check is a (tiny) paid Gemini request."""
+    global _check_cache
+    now = time.monotonic()
+    if _check_cache and now - _check_cache[0] < CHECK_CACHE_S:
+        return _check_cache[1]
+    result = _check_now()
+    _check_cache = (now, result)
+    return result
+
+
+def _check_now() -> tuple[bool, str]:
+    """Does the model answer? A real (tiny) request: a retired
     model still shows in the model list but refuses to generate."""
     if config.VOICE_STT != "gemini":
         return True, "Vosk (offline, English only)"

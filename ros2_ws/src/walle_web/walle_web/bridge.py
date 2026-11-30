@@ -1019,9 +1019,13 @@ class Bridge(SkillsMixin, Node):
                  "fitted" if devices.get("ltc2944") else
                  "not fitted -- the battery INA219 stands in (no counting while the robot is off)"),
             item("Charger current (INA219, USB-C)", devices.get("ina219") and battery.get("charger_a") is not None,
-                 ((f"{battery.get('charger_a')} A in, {battery.get('charger_v')} V, "
-                  + {True: "charging", False: "not charging"}.get(battery.get("charging"), "unknown")
-                  + (f"; battery net {battery.get('current_a'):+} A"
+                 ((f"{battery.get('charger_a')} A in at {battery.get('charger_v')} V "
+                  f"({abs(battery.get('charger_a') * battery.get('charger_v')):.1f} W)"
+                  + ("; charger supplying" if battery.get("charger_a") > 0.05 else "; charger idle")
+                  + ((f"; battery net {battery.get('current_a'):+} A ("
+                      + ("charging" if battery.get("current_a") > 0.02 else
+                         "the robot uses more than the charger gives" if battery.get("charger_a") > 0.05
+                         else "discharging") + ")")
                      if battery.get("current_a") is not None else ""))
                  if battery.get("charger_a") is not None else esp_missing if not devices.get("ina219")
                  else "no reading") + rawtxt(raw.get("charger_ina219"))),
@@ -1038,7 +1042,7 @@ class Bridge(SkillsMixin, Node):
                  f"channel {steering.get('channel')}, "
                  f"{base.get('motors', {}).get('steer_deg', 0):.0f} deg" if steering
                  else "base node not running"),
-            item("Cliff sensor", (not cliff.get("enabled", True)) or cliff.get("healthy")
+            item("Front cliff sensor", (not cliff.get("enabled", True)) or cliff.get("healthy")
                  or cliff.get("fault") == "paused while asleep",
                  "disabled in config" if cliff.get("enabled") is False
                  else ((cliff.get("fault") or f"{cliff.get('voltage')} V") if cliff
@@ -1097,8 +1101,8 @@ class Bridge(SkillsMixin, Node):
         reason = health.get("reason", "")
         items.append(item("Audio", health.get("available") or reason == "disabled in config",
                           reason))
-        from . import stt
-        items.append(item("Voice to text", *stt.check()))
+        # No "Voice to text" row: checking Gemini is a paid API request, and the device
+        # check can refresh every 2 s. stt.check() stays available for a manual test.
         return items
 
     def lidar_view(self) -> dict:

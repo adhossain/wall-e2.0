@@ -106,7 +106,7 @@ DEFAULTS = {
     "charger.jack_ratio": 30.6,          # 578k / 19.5k as built
     "charger.usbc_channel": 3,
     "charger.usbc_ratio": 7.8,           # 102k / 15k as built
-    "charger.plugged_v": 15.0,           # above this a charger counts as plugged in
+    "charger.plugged_v": 4.5,            # above this a charger counts as plugged in (USB-C PD: 5-20 V)
     # -- cliff
     "cliff.enabled": True,
     "cliff.channel": 1,
@@ -388,6 +388,11 @@ class PowerNode(Node):
                     self._publish_cliff(False)
                 time.sleep(0.02)
                 continue
+            if misses > 10 and not self.healthy:
+                # readings are back: say what the sensor is waiting for now
+                self.fault = (f"reads {voltage:.2f} V, below the {self.threshold:.2f} V threshold -- "
+                              "re-calibrate with cliff_cal" if voltage < self.threshold
+                              else "waiting for a steady floor reading")
             misses = 0
             self._cliff_sample(voltage)
 
@@ -621,6 +626,12 @@ class PowerNode(Node):
         self._window.append(voltage)
         threshold = self.threshold
         confirm = self.p.cliff_confirm_samples
+        if (not self.healthy and len(self._window) == self._window.maxlen
+                and max(self._window) < threshold and not self.fault.startswith("erratic")):
+            # a whole window below the threshold: an edge -- or a threshold that no longer
+            # fits the sensor (a new sensor or mount). Say both rather than "no reading".
+            self.fault = (f"reads {voltage:.2f} V, below the {threshold:.2f} V threshold: over "
+                          "an edge, or re-calibrate with cliff_cal")
 
         # An erratic reading is a wiring fault. Only judged on a full window
         # that is ALL floor: a window spanning a genuine edge holds both

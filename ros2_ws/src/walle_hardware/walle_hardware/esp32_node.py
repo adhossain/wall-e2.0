@@ -78,9 +78,11 @@ DEFAULTS = {
     "battery.sign": 1.0,
     "battery.offset_a": 0.0,         # zero offset (amps, after the sign), robot off
     # LD2450 radar: where it sits on the robot and which way it faces
-    "radar.x_m": 0.10,               # ahead of base_link
+    "radar.x_m": 0.10,               # the head's pan axis, ahead of base_link (rear axle)
+    "radar.arm_m": 0.0,              # radar ahead of the pan axis, turning with the head
     "radar.yaw_deg": 0.0,            # 0 = facing forward
     "radar.max_m": 6.0,              # targets further away are dropped
+    "radar.flip_x": False,           # True if a person on the LEFT reads as right (sensor x sign)
     "radar.on_head": True,           # mounted on the pan/tilt head, looking where the cameras look
     "radar.pan_offset_deg": 0.0,     # head pan reading when the head looks straight ahead
     "radar.head_moving_dps": 25.0,   # head turning faster than this: radar speeds unreliable
@@ -342,12 +344,16 @@ class Esp32Node(Node):
         people = []
         for x_mm, y_mm, v_cms in targets:
             fwd, left = y_mm / 1000.0, -x_mm / 1000.0          # sensor frame -> x ahead, y left
+            if self.p.radar_flip_x:
+                left = -left
             dist = math.hypot(fwd, left)
             if dist > self.p.radar_max_m:
                 continue
             fwd *= math.cos(tilt)                               # head tilted: horizontal part
-            rx = self.p.radar_x_m + fwd * math.cos(yaw) - left * math.sin(yaw)
-            ry = fwd * math.sin(yaw) + left * math.cos(yaw)
+            # the radar swings on an arm of radar.arm_m around the pan axis
+            arm = self.p.radar_arm_m
+            rx = self.p.radar_x_m + arm * math.cos(yaw) + fwd * math.cos(yaw) - left * math.sin(yaw)
+            ry = arm * math.sin(yaw) + fwd * math.sin(yaw) + left * math.cos(yaw)
             people.append({"x_m": round(rx, 2), "y_m": round(ry, 2),
                            "distance_m": round(math.hypot(rx, ry), 2),
                            "bearing_deg": round(math.degrees(math.atan2(ry, rx)), 1),

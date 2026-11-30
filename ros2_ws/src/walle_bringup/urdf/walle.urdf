@@ -103,7 +103,7 @@
   <joint name="pan_joint" type="revolute">
     <parent link="base_link"/>
     <child link="pan_link"/>
-    <origin xyz="0.12 0 0.22"/>
+    <origin xyz="0.185 0 0.22"/>  <!-- x measured 2026-11-30 (rear axle -> pan axis); z REDO -->
     <axis xyz="0 0 1"/>
     <limit lower="-1.5708" upper="1.5708" effort="1" velocity="2"/>
   </joint>

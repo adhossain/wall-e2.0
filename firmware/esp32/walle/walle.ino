@@ -78,7 +78,7 @@
 #include <VL53L1X.h>
 #include <U8g2lib.h>
 
-#define FW_VERSION 8
+#define FW_VERSION 9
 const int LINK_TX = 14, LINK_RX = 23;
 const long LINK_BAUD = 115200;
 const int XSHUT_F = 4, XSHUT_R = 13;
@@ -525,11 +525,15 @@ void loop() {
   }
   if (now - lastI >= 1000) {
     lastI = now;
-    // flags = devices producing readings NOW, not just found at boot
-    bool headLive = headOk && now - headAt < TOF_SILENT_MS;
-    bool frontLive = frontOk && now - frontAt < TOF_SILENT_MS;
-    bool rearLive = rearOk && now - rearAt < TOF_SILENT_MS;
-    bool radarLive = radarAt && now - radarAt < 2000;
+    // flags = devices producing readings NOW, not just found at boot. A fresh clock and a
+    // signed difference: a reading taken later in this loop is newer than `now`, and the
+    // unsigned "now - at" then wrapped to ~49 days -- the flag flickered off (fw 8 bug).
+    uint32_t t = millis();
+    auto recent = [t](uint32_t at, uint32_t limit) { return at && (int32_t)(t - at) < (int32_t)limit; };
+    bool headLive = headOk && recent(headAt, TOF_SILENT_MS);
+    bool frontLive = frontOk && recent(frontAt, TOF_SILENT_MS);
+    bool rearLive = rearOk && recent(rearAt, TOF_SILENT_MS);
+    bool radarLive = recent(radarAt, 2000);
     // devices plugged in (or back) later
     if (!inaChgOk) inaChgOk = inaBegin(bus2, 0x399F);
     if (!inaBatOk) inaBatOk = inaBegin(Wire, 0x29E7);
@@ -550,8 +554,8 @@ void loop() {
   // other bumper ToF (restarting one restarts both).
   static uint32_t lastRetry = 0, failedTries = 0;
   now = millis();
-  bool bumpers = now - frontAt > TOF_SILENT_MS || now - rearAt > TOF_SILENT_MS;
-  bool head = now - headAt > TOF_SILENT_MS;
+  bool bumpers = (int32_t)(now - frontAt) > (int32_t)TOF_SILENT_MS || (int32_t)(now - rearAt) > (int32_t)TOF_SILENT_MS;
+  bool head = (int32_t)(now - headAt) > (int32_t)TOF_SILENT_MS;
   // count only genuine recoveries (right after a restart the timestamps are fresh too)
   if (!bumpers && !head && frontOk && rearOk && headOk) failedTries = 0;
   if (now - lastRetry >= (failedTries < 3 ? 3000u : 30000u)) {

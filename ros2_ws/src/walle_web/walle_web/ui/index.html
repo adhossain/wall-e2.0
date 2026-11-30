@@ -684,6 +684,8 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
           <button data-tap="i2c_scan">Scan I2C</button>
           <button data-tap="imu_calibrate">Level IMU</button>
           <button id="healthBtn">Check hardware</button>
+          <label class="note" style="display:inline-flex;align-items:center;gap:6px">
+            <input type="checkbox" id="healthLive"> Live (every 2 s)</label>
         </div>
         <div id="healthList"></div>
         <p class="note" id="meta"></p>
@@ -1208,12 +1210,15 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
   });
 
   /* ---------- health ---------- */
-  $("healthBtn").addEventListener("click", async () => {
+  let healthBusy = false, healthTimer = null;
+  async function checkHardware(live){
+    if(healthBusy) return;
+    healthBusy = true;
     const box = $("healthList");
-    box.textContent = "";
-    say("Checking hardware…");
+    if(!live){ box.textContent = ""; say("Checking hardware…"); }
     try{
-      const health = await (await fetch("/api/health")).json();
+      const health = await (await fetch("/api/health", {cache: "no-store"})).json();
+      box.textContent = "";
       (health.items || []).forEach((item) => {
         const row = document.createElement("div");
         row.className = "hwrow " + (item.ok ? "pass" : "fail");
@@ -1232,9 +1237,20 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
         row.append(mark, what);
         box.appendChild(row);
       });
-      say(`${health.passed} of ${health.total} checked` +
-          (health.ok ? "." : " — see the failures above."));
-    }catch(err){ say("Could not reach the robot."); }
+      const summary = `${health.passed} of ${health.total} checked` +
+          (health.ok ? "." : " — see the failures above.");
+      if(live){ $("meta").textContent = summary + "  Live: updated " + new Date().toLocaleTimeString(); }
+      else say(summary);
+    }catch(err){ if(!live) say("Could not reach the robot."); else $("meta").textContent = "Live: robot not reachable"; }
+    finally{ healthBusy = false; }
+  }
+  $("healthBtn").addEventListener("click", () => checkHardware(false));
+  $("healthLive").addEventListener("change", (event) => {
+    clearInterval(healthTimer); healthTimer = null;
+    if(event.target.checked){
+      checkHardware(true);
+      healthTimer = setInterval(() => { if(!document.hidden) checkHardware(true); }, 2000);
+    }else $("meta").textContent = "";
   });
 
   /* ---------- IR remote configuration ---------- */
@@ -1543,15 +1559,23 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
       // Badge: charging = current coming in from the charger (INA219), so the
       // robot's own draw can't flip it. Below: net battery current (+ = into
       // the pack), charger in, robot load. Voltage: the INA219 when present.
+      // Which charger is plugged in comes from the input dividers (USB-C on A3,
+      // DC jack on A0); "charging" from the net battery current.
       const chg = $("chg");
-      chg.hidden = battery.charging == null;
+      const plugged = (battery.chargers && battery.chargers.plugged) || [];
+      chg.hidden = battery.charging == null && !plugged.length;
       chg.classList.toggle("on", battery.charging === true);
-      chg.classList.toggle("out", battery.charging === false);
-      chg.textContent = battery.charging ? "⚡ charging" : "discharging";
+      chg.classList.toggle("out", battery.charging !== true);
+      const via = plugged.length ? " · " + plugged.join(" + ") : "";
+      chg.textContent = battery.charging ? `⚡ charging${via}`
+        : plugged.length ? `🔌 ${plugged.join(" + ")} plugged · robot uses more` : "discharging";
+      chg.title = plugged.length
+        ? `charger input: DC jack ${battery.chargers.dc_jack_v ?? "?"} V, USB-C ${battery.chargers.usb_c_v ?? "?"} V`
+        : "no charger plugged in";
       const amp = (x) => x == null ? "—" : `${x > 0 ? "+" : ""}${Number(x).toFixed(2)} A`;
       const parts = [];
       if (battery.current_a != null) parts.push(`net <b>${amp(battery.current_a)}</b>`);
-      if (battery.charger_a != null) parts.push(`in ${Number(battery.charger_a).toFixed(2)}`);
+      if (battery.charger_a != null) parts.push(`USB-C in ${Number(battery.charger_a).toFixed(2)}`);
       if (battery.load_a != null) parts.push(`load ${Number(battery.load_a).toFixed(2)}`);
       $("amps").innerHTML = parts.join(" · ");
       $("cBat").title = `voltage from ${battery.voltage_source || "?"}; net = charger in − robot load, + = into the battery`;
