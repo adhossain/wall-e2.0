@@ -152,6 +152,8 @@ power:
       divider_bottom: 7500.0
       calibration: 1.0             # REDO: compare with a meter at the terminals
       cells: 5                     # 5S2P: five in series
+      capacity_ah: 5.0             # REDO: 2 x the cell capacity (e.g. 2 x 2.5 Ah); used for "full in" / "time left"
+      reserve_pct: 10.0            # "time left" counts down to the 10 % low-battery reserve
       internal_ohm: 0.10           # REDO: sag per amp on the new pack, from the battery log
       log_s: 60.0                  # ~/.walle/battery/YYYY-MM.csv, one line a minute
       warn_v: 16.0                 # 3.2 V/cell under load
@@ -190,7 +192,7 @@ esp32:
       offset_a: -0.0023            # measured 2026-11-29 with the charger unplugged (raw -220..-250 uV)
     battery:                       # battery INA219 (bus 1), stand-in for the LTC2944
       shunt_ohms: 0.005            # R005 in the main battery wire
-      sign: 1.0                    # as wired: discharging reads negative = "out of the battery"
+      sign: -1.0                   # flipped 2026-12-03: sense wires swapped in the rebuild (charging read negative)
       offset_a: 0.0                # REDO: reading with the robot switched off
     radar:                         # HLK-LD2450, on the camera head (Nov 2026)
       x_m: 0.185                   # measured 2026-11-30: rear axle -> pan servo axis

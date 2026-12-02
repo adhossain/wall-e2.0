@@ -48,3 +48,13 @@ def test_charger_events():
     g.update(7.6, 0.3, True, now=1)
     g.update(7.4, -1.0, False, now=2)
     assert g.take_events() == ["charger on", "charger off"]
+
+
+def test_time_estimates():
+    from walle_hardware.battery_gauge import time_estimates
+    t = time_estimates(60, 0.5, 5.0)                 # 2 Ah missing at 0.5 A, x1.15
+    assert t["time_to_full_min"] == round(2.0 / 0.5 * 1.15 * 60) and t["time_left_min"] is None
+    t = time_estimates(60, -0.5, 5.0)                # 2.5 Ah above the 10 % reserve at 0.5 A
+    assert t["time_left_min"] == 300 and t["time_to_full_min"] is None
+    assert time_estimates(60, 0.01, 5.0) == {"time_to_full_min": None, "time_left_min": None}
+    assert time_estimates(100, 0.3, 5.0)["time_to_full_min"] == 0

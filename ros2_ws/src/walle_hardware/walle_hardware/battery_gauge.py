@@ -106,3 +106,25 @@ class Gauge:
     def take_events(self) -> list[str]:
         events, self.events = self.events, []
         return events
+
+
+def time_estimates(percent: float, net_a: float, capacity_ah: float, reserve_pct: float = 10.0,
+                   idle_a: float = 0.05, taper_factor: float = 1.15, max_h: float = 48.0) -> dict:
+    """Minutes to full (charging) or left to run (discharging), from the battery %,
+    the SMOOTHED net current (+ into the battery) and the pack's capacity.
+
+    Charging: the missing amp-hours at today's rate, stretched by taper_factor for the
+    slow constant-voltage end. Running: the amp-hours above reserve_pct (the low-battery
+    warning sits there) at today's draw. None when the current is too small to say."""
+    out = {"time_to_full_min": None, "time_left_min": None}
+    if capacity_ah <= 0 or math.isnan(net_a) or math.isnan(percent):
+        return out
+    if net_a > idle_a:
+        missing = capacity_ah * max(0.0, 100.0 - percent) / 100.0
+        hours = missing / net_a * taper_factor
+        out["time_to_full_min"] = round(min(max_h, hours) * 60)
+    elif net_a < -idle_a:
+        usable = capacity_ah * max(0.0, percent - reserve_pct) / 100.0
+        hours = usable / -net_a
+        out["time_left_min"] = round(min(max_h, hours) * 60)
+    return out

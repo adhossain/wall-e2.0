@@ -78,7 +78,7 @@
 #include <VL53L1X.h>
 #include <U8g2lib.h>
 
-#define FW_VERSION 9
+#define FW_VERSION 10
 const int LINK_TX = 14, LINK_RX = 23;
 const long LINK_BAUD = 115200;
 const int XSHUT_F = 4, XSHUT_R = 13;
@@ -537,7 +537,8 @@ void loop() {
     // devices plugged in (or back) later
     if (!inaChgOk) inaChgOk = inaBegin(bus2, 0x399F);
     if (!inaBatOk) inaBatOk = inaBegin(Wire, 0x29E7);
-    if (!muxOk) { muxOk = present(bus2, MUX_ADDR); if (muxOk) muxSelect(0x00); }
+    // re-checked every second (fw 9 only looked until found, so an unplugged mux stayed "found")
+    { bool was = muxOk; muxOk = present(bus2, MUX_ADDR); if (muxOk && !was) muxSelect(0x00); }
     ltcOk = present(bus2, LTC_ADDR);
     int16_t dummy;
     if (inaBatOk && !inaRead(Wire, 0x02, dummy)) inaBatOk = false;

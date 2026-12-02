@@ -104,7 +104,11 @@ h1,h2{margin:0;font-weight:600}
 .chg{margin-left:6px;padding:0 4px;border:1px solid var(--rule);border-radius:2px;letter-spacing:.1em;color:var(--muted)}
 .chg.on{color:var(--phosphor);border-color:var(--phosphor-dim)}
 .chg.out{color:var(--amber);border-color:var(--amber)}
-.amps{font-size:10px;color:var(--muted);margin-top:4px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.amps{font-size:10px;color:var(--muted);margin-top:4px;font-variant-numeric:tabular-nums;white-space:normal;overflow-wrap:anywhere}
+/* the battery cell carries the charger badge, currents and the time estimate: two columns wide */
+#cBat{grid-column:span 2;min-width:0}
+.eta{font-size:11px;color:var(--phosphor);margin-top:2px;font-variant-numeric:tabular-nums}
+.eta:empty{display:none}
 .amps b{font-weight:normal;color:var(--phosphor)}
 .cell.warn .gauge span{background:var(--amber)}
 .cell.alarm .gauge span{background:var(--alarm)}
@@ -334,7 +338,7 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
 
     <div class="readout" id="readout">
       <div class="cell" id="cBat"><div class="k">Battery <span class="chg" id="chg" hidden></span></div><div class="v">—<small>V</small></div>
-        <div class="gauge"><span></span></div><div class="amps" id="amps"></div></div>
+        <div class="gauge"><span></span></div><div class="amps" id="amps"></div><div class="eta" id="eta"></div></div>
       <div class="cell" id="cDist"><div class="k">Range</div><div class="v">—<small>cm</small></div></div>
       <div class="cell" id="cSpeed"><div class="k">Speed</div><div class="v">—<small>%</small></div></div>
       <div class="cell" id="cTemp"><div class="k">CPU temp</div><div class="v">—<small>&deg;C</small></div></div>
@@ -1577,8 +1581,12 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
       if (battery.current_a != null) parts.push(`net <b>${amp(battery.current_a)}</b>`);
       if (battery.charger_a != null) parts.push(`USB-C in ${Number(battery.charger_a).toFixed(2)}`);
       if (battery.load_a != null) parts.push(`load ${Number(battery.load_a).toFixed(2)}`);
+      const hm = (m) => m >= 60 ? `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, "0")} min` : `${m} min`;
       $("amps").innerHTML = parts.join(" · ");
-      $("cBat").title = `voltage from ${battery.voltage_source || "?"}; net = charger in − robot load, + = into the battery`;
+      $("eta").textContent = battery.time_to_full_min != null ? `full in ${hm(battery.time_to_full_min)}`
+        : battery.time_left_min != null ? `≈ ${hm(battery.time_left_min)} left` : "";
+      $("cBat").title = `voltage from ${battery.voltage_source || "?"}; net = charger in − robot load, + = into the battery`
+        + (battery.capacity_ah ? `; estimates for a ${battery.capacity_ah} Ah pack at the last minute's average current` : "");
 
       setCell("cDist", data.distance == null ? "—" : Math.round(data.distance), "cm",
               data.distance != null && data.distance < 15 ? "warn" : null);

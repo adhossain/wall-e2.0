@@ -75,7 +75,7 @@ from rclpy.node import Node
 from walle_interfaces.msg import CliffState
 
 from . import calibration
-from .battery_gauge import Gauge
+from .battery_gauge import Gauge, time_estimates
 from .drivers import i2c
 from .drivers.adc import make_adc
 from .node_util import (ERROR, OK, SENSOR, WARN, StatusPublisher, declare, run, slow_when_asleep,
@@ -92,6 +92,9 @@ DEFAULTS = {
     "battery.divider_bottom": 1000.0,
     "battery.calibration": 7.70 / 7.50,
     "battery.cells": 2,                  # in series (2S3P = 2)
+    "battery.capacity_ah": 5.0,          # usable pack capacity, for the time-to-full / time-left estimates
+    "battery.reserve_pct": 10.0,         # "time left" counts down to this, not to 0 %
+    "battery.estimate_smooth_s": 60.0,   # current averaged over about this long for the estimates
     "battery.internal_ohm": 0.15,        # pack + BMS + wiring; sag per amp. Measured from the log
     "battery.warn_v": 6.4,               # LOADED volts: the low-battery alarm
     "battery.log_s": 60.0,               # battery log interval; 0 = no log
@@ -312,6 +315,8 @@ class PowerNode(Node):
         self.bat_ah = math.nan
         self.bat_at = 0.0
         self.analog = [math.nan] * 4
+        self.net_smooth = math.nan         # net battery current, averaged, for the time estimates
+        self.net_smooth_at = 0.0
 
         if self.on_esp32:
             self.create_subscription(Float32MultiArray, "/esp32/charger", self._on_charger, 10)
@@ -427,9 +432,23 @@ class PowerNode(Node):
         jack = volts(int(self.p.charger_jack_channel), float(self.p.charger_jack_ratio))
         usbc = volts(int(self.p.charger_usbc_channel), float(self.p.charger_usbc_ratio))
         limit = float(self.p.charger_plugged_v)
-        return {"dc_jack_v": jack, "usb_c_v": usbc,
-                "plugged": [name for name, v in (("DC jack", jack), ("USB-C", usbc))
-                            if v is not None and v > limit]}
+        battery_v = self.voltage if self.present else 0.0
+
+        def usb_plugged() -> bool:
+            # Without the blocking diode the battery leaks back through the charger
+            # board's MOSFET body diodes and charges its input capacitor to about the
+            # battery voltage minus 0.4 V, unplugged or not. So USB-C counts as plugged
+            # when the charger supplies current, or its input is clearly ABOVE the battery
+            # (the leak always sits below it).
+            supplying = self._charger_fresh() and self.charger_a > 0.03
+            above = usbc is not None and usbc > limit and usbc > battery_v + 0.2
+            return supplying or above
+        plugged = []
+        if jack is not None and jack > limit:
+            plugged.append("DC jack")
+        if usb_plugged():
+            plugged.append("USB-C")
+        return {"dc_jack_v": jack, "usb_c_v": usbc, "plugged": plugged}
 
     def _update_charging(self) -> None:
         """Charging = current flowing in from the charger. With the INA219 in
@@ -501,6 +520,7 @@ class PowerNode(Node):
             if not self._restored:
                 self._restore_gauge()
             self.percent = self.gauge.update(self.voltage, self.battery_current(), self.charging)
+            self._smooth_net()
         # Under a volt is not a flat 2S pack, it is no pack: a divider with
         # nothing on it, or a floating input on the bench. Treating it as
         # "low" would sound the alarm every minute and -- worse -- switch the
@@ -531,6 +551,27 @@ class PowerNode(Node):
         msg.current = float(self.battery_current())
         msg.temperature = math.nan
         self.battery_pub.publish(msg)
+
+    def _smooth_net(self) -> None:
+        """Exponential average of the net current: a motor start must not make
+        'time left' jump from 9 h to 40 min."""
+        net, now = self.battery_current(), time.monotonic()
+        if math.isnan(net):
+            return
+        if math.isnan(self.net_smooth) or (self.net_smooth > 0) != (net > 0) and abs(net) > 0.2:
+            self.net_smooth = net                    # first reading, or the charger came / went
+        else:
+            alpha = min(1.0, (now - self.net_smooth_at) / max(1.0, float(self.p.battery_estimate_smooth_s)))
+            self.net_smooth += alpha * (net - self.net_smooth)
+        self.net_smooth_at = now
+
+    def estimates(self) -> dict:
+        if not self.present:
+            return {"time_to_full_min": None, "time_left_min": None}
+        out = time_estimates(self.percent, self.net_smooth, float(self.p.battery_capacity_ah),
+                             float(self.p.battery_reserve_pct))
+        out["capacity_ah"] = float(self.p.battery_capacity_ah)
+        return out
 
     # -- battery log --------------------------------------------------------------
     def _state_file(self) -> str:
@@ -711,7 +752,8 @@ class PowerNode(Node):
                         "battery_ina219": None if not self._battery_ina_fresh() else
                         {"current_a": round(self.bat_a, 3), "voltage": round(self.bat_v, 2),
                          "ah_since_esp32_start": round(self.bat_ah, 4)},
-                        "chargers": self.chargers()},
+                        "chargers": self.chargers(),
+                        **self.estimates()},
             "cliff": {"enabled": self.p.cliff_enabled, "bypassed": self.bypassed,
                       "battery_v": round(self.voltage, 2) if self.voltage else None,
                       "min_battery_v": self.p.cliff_min_battery_v,
