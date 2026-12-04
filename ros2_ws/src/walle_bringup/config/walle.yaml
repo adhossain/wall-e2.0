@@ -188,8 +188,9 @@ esp32:
     port: /dev/ttyS0
     baud: 115200
     ina219:
-      shunt_ohms: 0.1              # stock R100, in the USB-C charger line (bus 2)
-      offset_a: -0.0023            # measured 2026-11-29 with the charger unplugged (raw -220..-250 uV)
+      shunt_ohms: 0.005            # R005 fitted 2026-12-03 (was the stock R100): less voltage drop
+      sign: -1.0                   # sense wires reversed when the shunt was changed (charging read negative)
+      offset_a: 0.038              # measured 2026-12-03, charger unplugged: chip offset ~ -195 uV over R005
     battery:                       # battery INA219 (bus 1), stand-in for the LTC2944
       shunt_ohms: 0.005            # R005 in the main battery wire
       sign: -1.0                   # flipped 2026-12-03: sense wires swapped in the rebuild (charging read negative)

@@ -71,6 +71,7 @@ DEFAULTS = {
     "sleep_tof_stale_s": 2.0,
     "quiet_when_asleep": True,
     "ina219.shunt_ohms": 0.1,        # the module's stock R100
+    "ina219.sign": 1.0,              # -1 if charging reads negative as wired
     "ina219.offset_a": 0.0,          # zero offset, measured with the charger unplugged
     # Battery INA219 (fw 8, bus 1): stands in for the LTC2944. Shunt R005 in the main
     # battery wire; sign +1 if a charging current reads positive as wired.
@@ -290,7 +291,7 @@ class Esp32Node(Node):
         elif kind == "charger":
             shunt_v, bus_v = value
             self.raw["charger_ina219"] = {"shunt_uV": round(shunt_v * 1e6), "bus_mV": round(bus_v * 1000)}
-            amps = shunt_v / self.p.ina219_shunt_ohms - self.p.ina219_offset_a
+            amps = float(self.p.ina219_sign) * shunt_v / self.p.ina219_shunt_ohms - self.p.ina219_offset_a
             self.charger = (amps, bus_v)
             self.charger_pub.publish(Float32MultiArray(data=[float(amps), float(bus_v)]))
         elif kind == "battery":

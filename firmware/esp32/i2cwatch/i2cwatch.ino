@@ -232,7 +232,7 @@ void loop() {
     float dt = (millis() - lastA) / 1000.0f;
     lastA = millis();
     float busV = NAN, amps = NAN, batV = NAN, batA = NAN;
-    if (analogOn && live[2]) inaRead(bus2, 0.1f, busV, amps);      // charger, R100
+    if (analogOn && live[2]) { inaRead(bus2, 0.005f, busV, amps); amps = -amps; }   // charger, R005 (2026-12-03), wires reversed
     if (analogOn && live[9]) { inaRead(Wire, 0.005f, batV, batA); batA *= BAT_SIGN; }   // battery, R005
     float fps = (frames - framesAtLast) / dt; framesAtLast = frames;
     Serial.printf("A,%.3f,%.3f,%.3f,%.3f,%.2f,%.3f,%.1f,%d,%d,%.2f,%.3f\n", adsV[0], adsV[1], adsV[2], adsV[3],

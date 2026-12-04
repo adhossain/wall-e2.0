@@ -108,6 +108,7 @@ h1,h2{margin:0;font-weight:600}
 /* the battery cell carries the charger badge, currents and the time estimate: two columns wide */
 #cBat{grid-column:span 2;min-width:0}
 .eta{font-size:11px;color:var(--phosphor);margin-top:2px;font-variant-numeric:tabular-nums}
+.cell .v .pct{margin-left:12px}
 .eta:empty{display:none}
 .amps b{font-weight:normal;color:var(--phosphor)}
 .cell.warn .gauge span{background:var(--amber)}
@@ -1559,6 +1560,9 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--phosph
       const battery = data.battery || {};
       const level = battery.percent <= 15 ? "alarm" : (battery.percent <= 35 ? "warn" : null);
       setCell("cBat", (battery.voltage ?? 0).toFixed(2), "V", level);
+      // the percentage next to the voltage (the bar below shows the same)
+      if (battery.present) $("cBat").querySelector(".v").insertAdjacentHTML("beforeend",
+        `<span class="pct">${battery.percent ?? 0}<small>%</small></span>`);
       $("cBat").querySelector(".gauge span").style.width = (battery.percent || 0) + "%";
       // Badge: charging = current coming in from the charger (INA219), so the
       // robot's own draw can't flip it. Below: net battery current (+ = into
