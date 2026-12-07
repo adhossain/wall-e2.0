@@ -130,6 +130,10 @@ Wired straight to 5 V, always on (their light sensor keeps them dark in daylight
 3. MP1584 at 5.1 V, measured with no load.
 4. HAT, then the ESP32 and the rest.
 
+## Charging dock (planned)
+
+See [docking-plan.md](docking-plan.md): lidar + retroreflective tape (chosen) or an IR beacon to line up, rear spring contacts, 24 V dock into the robot's XL4015, docking detected on the A0 divider.
+
 ## Software status (2026-11-29)
 
 Done: ESP32 fw 8 (all devices, raw frames, mux, HuskyLens power, radar, both INA219s, rear cliff); Pi parser, esp32/power/base nodes, battery INA219 as the gauge (5S), charger detection (A0 ×30.6, A3 ×7.8), `/radar/targets`, radar people on the lidar page, Claude `find_people` + radar in `who_is_there` / `get_surroundings`, rear cliff guard (reverse, after `cliff_cal --rear`), HuskyLens off in sleep, device check with raw values. Charger INA219 offset measured (−2.3 mA).
