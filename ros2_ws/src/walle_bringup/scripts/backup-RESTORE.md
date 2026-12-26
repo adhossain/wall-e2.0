@@ -20,7 +20,13 @@ Wi-Fi password, pasted images.
 2. Clone the robot repo to the **same path**:
    `git clone https://github.com/adhossain/wall-e2.0 /home/adnan/wall-e`
    (Claude Code finds the conversations by that path.)
-3. Run `ros2_ws/src/walle_bringup/scripts/setup_pi.sh`, then build the workspace.
+3. If Claude Code does the setup, give it passwordless sudo first (the old
+   `/etc/sudoers.d/claude` is not backed up):
+   `echo "adnan ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/claude && sudo chmod 440 /etc/sudoers.d/claude`
+   Then run `ros2_ws/camera/setup_camera.sh` (ROS 2 + libcamera, ~1 h) and
+   `ros2_ws/src/walle_bringup/scripts/setup_pi.sh` (builds the workspace).
+   Piper voices and the Vosk model are not backed up: download them again
+   (README.md, Voice). The Gemini key goes back in `~/.walle/gemini_key`.
 4. Clone this repo and put things back:
 
    ```bash

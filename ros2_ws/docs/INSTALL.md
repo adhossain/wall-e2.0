@@ -163,7 +163,6 @@ wall-e/
 │   ├── camera/setup_camera.sh   ROS 2 + libcamera install (run first)
 │   ├── patches/             the camera_ros patch
 │   └── docs/                this guide and the references
-└── oldfirmware/             the pre-ROS firmware, for reference
 ```
 
 ### 4.2 What runs on the Pi

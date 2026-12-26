@@ -1,6 +1,6 @@
 """Calibrate the ACS712 pack-current sensor on ADS1115 A3.
 
-Follows the wiring note (oldfirmware/docs/Current Sensor Wiring.md):
+Follows the old firmware's wiring note (Current Sensor Wiring.md, in git history):
 measure the real zero instead of trusting the datasheet's 2.5 V, then plug
 in only the charger to learn which sign means "charging".
 

@@ -8,7 +8,6 @@ sound board (speaker + mic) and a web console with Claude mode.
 |---|---|
 | [ros2_ws/](ros2_ws/) | the ROS 2 workspace: every node, the web console, settings, services ([README](ros2_ws/README.md)) |
 | [firmware/esp32/](firmware/esp32/) | the ESP32 sensor board firmware (`walle/`) and the build/flash script `esp.sh` |
-| [oldfirmware/](oldfirmware/) | the original, pre-ROS firmware, for reference |
 
 **Building or reinstalling it: [ros2_ws/docs/INSTALL.md](ros2_ws/docs/INSTALL.md).**
 ESP32 wiring in detail: [ros2_ws/docs/esp32-pinout.md](ros2_ws/docs/esp32-pinout.md).

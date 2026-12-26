@@ -113,7 +113,8 @@ step "Camera driver source (git submodule)"
 # camera_ros is built from source against the Raspberry Pi libcamera fork
 # that camera/setup_camera.sh installed in /usr/local.
 (cd "$WS/.." && git submodule update --init ros2_ws/src/camera_ros) && ok "camera_ros checked out"
-# libcamera 0.7 dropped libcamera::dynamic_extent for std::dynamic_extent.
+# The Pi libcamera fork 0.7 dropped libcamera::dynamic_extent for std::span;
+# upstream camera_ros only switches to std::span from libcamera 0.8.
 CAM_PATCH="$WS/patches/camera_ros-libcamera-0.7.patch"
 if (cd "$WS/src/camera_ros" && git apply --check -R "$CAM_PATCH" 2>/dev/null); then
     echo "    camera_ros patch already applied"
@@ -130,8 +131,9 @@ source /opt/ros/jazzy/setup.bash
 set -u
 [ -f /etc/ros/rosdep/sources.list.d/20-default.list ] || sudo rosdep init
 rosdep update -q
-# libcamera comes from /usr/local (the Pi fork), never from apt.
-rosdep install -y --from-paths "$WS/src" --ignore-src --rosdistro jazzy --skip-keys=libcamera
+# libcamera comes from /usr/local (the Pi fork), never from apt. espeak-ng is
+# installed by apt above but has no rosdep key.
+rosdep install -y --from-paths "$WS/src" --ignore-src --rosdistro jazzy --skip-keys="libcamera espeak-ng"
 # The Pi libcamera fork marks libcamera::Span deprecated and camera_ros builds
 # with -Werror, so keep that one warning from failing the build. -j2: a 4 GB
 # Pi can run out of memory compiling camera_ros with more.

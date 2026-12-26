@@ -1,12 +1,13 @@
 # WALL-E 2.0 on ROS 2 Jazzy
 
-WALL-E 2.0: the original firmware (`oldfirmware/`, Raspberry Pi OS Trixie) migrated to
+WALL-E 2.0: the original firmware (Raspberry Pi OS Trixie; removed from the repo
+2026-12-26, still in git history) migrated to
 ROS 2 Jazzy on Ubuntu 24.04. Same robot: Pi 4, Adeept Robot HAT V3, Hiwonder
 Ackermann chassis, RPLIDAR C1. Same web console, same command names.
 
-Read `../oldfirmware/docs/ros2-migration.md` first: it says which numbers
-carry over (the drivetrain) and which must be measured again (everything
-positional). This README assumes you have.
+The migration notes (which numbers carried over from the old firmware, which
+were measured again) are in git history: `oldfirmware/docs/ros2-migration.md`
+(the folder was removed 2026-12-26).
 
 ## Setup
 
@@ -111,7 +112,7 @@ bridge or behaviour stops the car.
 
 Not ported, because the drivetrain did not move and the doc says carry the
 numbers over: `encoder_cal.py`, `speed_cal.py`, `drift_cal.py`,
-`gyro_cal.py`, `motor_diag.py`. They live in `oldfirmware/` if needed.
+`gyro_cal.py`, `motor_diag.py`. They are in git history (`oldfirmware/`) if needed.
 
 ## Sleep mode (saving power when idle)
 
