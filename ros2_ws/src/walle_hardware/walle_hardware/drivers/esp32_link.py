@@ -12,7 +12,8 @@ ESP32 -> Pi
     $A,<a0_mV>,<a1_mV>,<a3_mV>            4 Hz: ADS1115 pin voltages, before dividers
     $P,<shunt_uV>,<bus_mV>                10 Hz: INA219 in the charger line (fw 4): shunt
                                           voltage (+ = into the battery) and the voltage at VIN-
-    $I,<fw>,<uptime_s>,<flags>,<badL>,<badR>,<rx_bad>[,<tof_restarts>[,<quiet>]]
+    $I,<fw>,<uptime_s>,<flags>,<badL>,<badR>,<rx_bad>[,<tof_restarts>[,<quiet>
+        [,<radar_frames>[,<bus2_recoveries>]]]]   (bus2_recoveries fw 13)
                                           1 Hz: flags bits 0 ADS, 1 head ToF, 2 front ToF,
                                           3 rear ToF, 4 OLED, 5 HuskyLens, 6 INA219 (ToF bits: a reading
                                           in the last 1.5 s); tof_restarts from fw 3, quiet fw 7
@@ -41,8 +42,9 @@ from dataclasses import dataclass, field
 log = logging.getLogger(__name__)
 
 # fw 8: bit 6 "ina219" is the charger INA219 (name kept for older readers)
+# fw 13: bit 8 was the PCA9548A mux (removed); now "bus 2 stuck"
 FLAG_NAMES = ("ads", "tof_head", "tof_front", "tof_rear", "oled", "huskylens", "ina219",
-              "ina219_battery", "mux", "ltc2944", "radar", "husky_power")
+              "ina219_battery", "bus2_stuck", "ltc2944", "radar", "husky_power")
 TOF_IDS = {"h": "head", "f": "front", "r": "rear"}
 TOF_TIMEOUT = 254
 
@@ -97,6 +99,7 @@ class Info:
     tof_restarts: int = 0
     quiet: bool = False
     radar_frames: int = 0
+    bus2_recoveries: int = 0
 
 
 HUSKY_MODES = ("face", "tracking", "objects", "line", "colour", "tag", "classify")
@@ -176,6 +179,8 @@ class Parser:
             return "charger", (int(f[1]) / 1e6, int(f[2]) / 1000.0)    # shunt V, bus V
         if kind == "B" and len(f) == 4:            # fw 8: battery INA219, raw as wired
             return "battery", (int(f[1]) / 1e6, int(f[2]) / 1000.0, int(f[3]) / 1e6)  # V, V, V*s
+        if kind == "C" and len(f) == 6:            # fw 11: LTC2944 gauge, raw registers
+            return "gauge", tuple(int(v) for v in f[1:])       # charge, volt, curr, temp, status
         if kind == "R" and len(f) == 10:           # fw 8: LD2450, up to 3 targets
             values = [int(v) for v in f[1:]]
             return "radar", [tuple(values[i:i + 3]) for i in range(0, 9, 3)
@@ -184,12 +189,13 @@ class Parser:
             objects = [HuskyObject("block" if f[i] == "b" else "arrow", *map(int, f[i + 1:i + 6]))
                        for i in range(5, len(f), 6)]
             return "husky", Husky(int(f[1]), int(f[2]), int(f[3]), objects)
-        if kind == "I" and len(f) in (7, 8, 9, 10):
+        if kind == "I" and len(f) in (7, 8, 9, 10, 11):
             flags = int(f[3])
             return "info", Info(int(f[1]), int(f[2]),
                                 {name: bool(flags >> bit & 1) for bit, name in enumerate(FLAG_NAMES)},
                                 int(f[4]), int(f[5]), int(f[6]), int(f[7]) if len(f) >= 8 else 0,
-                                len(f) >= 9 and f[8] == "1", int(f[9]) if len(f) >= 10 else 0)
+                                len(f) >= 9 and f[8] == "1", int(f[9]) if len(f) >= 10 else 0,
+                                int(f[10]) if len(f) >= 11 else 0)
         return None
 
 

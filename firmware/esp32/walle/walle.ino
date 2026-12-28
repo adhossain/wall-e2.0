@@ -29,17 +29,26 @@
 //                                              voltage summed over time since boot (uV x s,
 //                                              sampled every 20 ms) for coulomb counting -- the
 //                                              INA219 has no counter of its own.
+//   $C,<charge>,<volt>,<curr>,<temp>,<status>   10 Hz (2 Hz quiet). LTC2944 battery gauge (fw 11,
+//                                              bus 1 or 2, 0x64), raw 16-bit registers: the Pi
+//                                              applies the shunt (R005), prescaler 256 and sign.
+//                                              charge = accumulated-charge register (wraps; the
+//                                              chip keeps counting while the ESP32 restarts, as
+//                                              long as the battery powers it), volt = 70.8 V full
+//                                              scale, curr = 32767 at zero, temp = 510 K full scale.
 //   $R,<x1>,<y1>,<v1>,<x2>,<y2>,<v2>,<x3>,<y3>,<v3>
 //                                              ~10 Hz. HLK-LD2450 radar: up to 3 targets, x/y in
 //                                              mm (x + = right, y = ahead), v in cm/s; 0,0,0 = no
 //                                              target in that slot.
-//   $I,<fw>,<uptime_s>,<flags>,<badL>,<badR>,<rx_bad>,<tof_restarts>,<quiet>,<radar_frames>
+//   $I,<fw>,<uptime_s>,<flags>,<badL>,<badR>,<rx_bad>,<tof_restarts>,<quiet>,<radar_frames>,
+//       <bus2_recoveries> (fw 13)
 //                                              1 Hz. flags bits: 0 ADS, 1 head ToF, 2 front ToF,
 //                                              3 rear ToF, 4 OLED, 5 HuskyLens answers, 6 charger
-//                                              INA219, 7 battery INA219, 8 PCA9548A mux, 9 LTC2944
+//                                              INA219, 7 battery INA219, 8 bus 2 stuck (fw 13; was the PCA9548A mux), 9 LTC2944
 //                                              present, 10 radar (frames in the last 2 s),
 //                                              11 HuskyLens power on. ToF bits mean "produced a
 //                                              reading in the last 1.5 s".
+//                                              bus2_recoveries = times bus 2 was freed.
 //   $H,<algo>,<frame>,<learned>,<n>[,<k>,<id>,<x>,<y>,<w>,<h>]*n
 //                                              ~10 Hz while the HuskyLens answers. algo = the mode
 //                                              the Pi last set (-1 none since boot), frame = its
@@ -65,10 +74,11 @@
 //                                              itself 15 s after the last $Z,1.
 //
 // Buses (both 100 kHz):
-//   bus 1 (SDA 21 / SCL 22): head ToF 0x29, OLED 0x3C, ADS1115 0x48, battery INA219 0x40.
+//   bus 1 (SDA 21 / SCL 22): head ToF 0x29, OLED 0x3C, ADS1115 0x48, battery INA219 0x40
+//         (replaced by the LTC2944 0x64 on 2026-12-27; either is used if present).
 //   bus 2 (SDA 16 / SCL 27 -- GPIO17 is shorted to ground on this board): charger INA219 0x40,
-//         PCA9548A 0x70 (HuskyLens 0x32 on its channel 0), front ToF 0x30 (XSHUT 4),
-//         rear ToF 0x31 (XSHUT 13), LTC2944 0x64 (presence only until a working one is fitted).
+//         HuskyLens 0x32, front ToF 0x30 (XSHUT 4),
+//         rear ToF 0x31 (XSHUT 13). The LTC2944 is looked for on both buses (bus 1 first).
 // Encoders: left A 26 / B 25 (rewired 2026-11-29), right A 32 / B 33, full quadrature decode.
 // HuskyLens power: GPIO18 (D4184 + P-FET), high = on. Radar: UART1 RX 34 / TX 19, 256000.
 // Flash: firmware/esp32/esp.sh flash walle
@@ -78,13 +88,13 @@
 #include <VL53L1X.h>
 #include <U8g2lib.h>
 
-#define FW_VERSION 10
+#define FW_VERSION 13
 const int LINK_TX = 14, LINK_RX = 23;
 const long LINK_BAUD = 115200;
 const int XSHUT_F = 4, XSHUT_R = 13;
 const int HUSKY_PWR = 18, RADAR_RX = 34, RADAR_TX = 19;
 const int JACK_CH = 0, CLIFF_R_CH = 1, CLIFF_F_CH = 2, USBC_CH = 3;
-const uint8_t INA_ADDR = 0x40, MUX_ADDR = 0x70, LTC_ADDR = 0x64;
+const uint8_t INA_ADDR = 0x40, LTC_ADDR = 0x64;
 
 TwoWire bus2 = TwoWire(1);
 HardwareSerial radar(1);
@@ -94,7 +104,7 @@ const uint32_t QUIET_HOLD_MS = 15000;
 Adafruit_ADS1115 ads;
 VL53L1X tofHead, tofFront, tofRear;
 U8G2_SH1106_128X64_NONAME_F_HW_I2C oled(U8G2_R0, U8X8_PIN_NONE);
-bool adsOk, headOk, frontOk, rearOk, oledOk, huskyOk, inaChgOk, inaBatOk, muxOk, ltcOk;
+bool adsOk, headOk, frontOk, rearOk, oledOk, huskyOk, inaChgOk, inaBatOk, ltcOk;
 bool huskyPower = true;
 // Up here, before any function: Arduino puts its generated prototypes above the first one.
 struct HlFrame { uint8_t cmd, len; uint8_t d[32]; };   // one HuskyLens frame
@@ -181,11 +191,38 @@ void batSample() {
   batLastAt = now;
 }
 
-// ---- PCA9548A: the HuskyLens sits on channel 0; it is selected only while we talk to it,
-// so a powered-off HuskyLens can never hold bus 2 down.
-bool muxSelect(uint8_t mask) {
-  if (!muxOk) return true;      // no mux: HuskyLens straight on bus 2
-  bus2.beginTransmission(MUX_ADDR); bus2.write(mask); return bus2.endTransmission() == 0;
+// ---- LTC2944 battery gauge. Control register: ADC automatic (11), prescaler M = 256 (100),
+// ALCC pin off (00), no shutdown -> 0xE0. Writing it does not clear the charge register.
+// Registers 0x00..0x15 are read in one burst (auto-increment).
+const uint8_t LTC_CTRL = 0xE0;
+TwoWire *ltcBus = nullptr;
+uint16_t ltcCharge, ltcVolt, ltcCurr, ltcTemp; uint8_t ltcStatus;
+bool ltcBegin() {
+  TwoWire *buses[] = {&Wire, &bus2};
+  for (TwoWire *w : buses) {
+    if (!present(*w, LTC_ADDR)) continue;
+    w->beginTransmission(LTC_ADDR); w->write(0x01); w->write(LTC_CTRL);
+    if (w->endTransmission() == 0) { ltcBus = w; return true; }
+  }
+  ltcBus = nullptr;
+  return false;
+}
+bool ltcRead() {
+  if (!ltcBus) return false;
+  uint8_t r[22];
+  ltcBus->beginTransmission(LTC_ADDR); ltcBus->write(0x00);
+  if (ltcBus->endTransmission(false) != 0) return false;
+  if (ltcBus->requestFrom(LTC_ADDR, (uint8_t)22) != 22) return false;
+  for (int i = 0; i < 22; i++) r[i] = ltcBus->read();
+  if (r[1] != LTC_CTRL) {                          // the chip lost power and reset: set it up again
+    ltcBus->beginTransmission(LTC_ADDR); ltcBus->write(0x01); ltcBus->write(LTC_CTRL); ltcBus->endTransmission();
+  }
+  ltcStatus = r[0];
+  ltcCharge = r[2] << 8 | r[3];
+  ltcVolt = r[8] << 8 | r[9];
+  ltcCurr = r[14] << 8 | r[15];
+  ltcTemp = r[20] << 8 | r[21];
+  return true;
 }
 
 // ---- ToF
@@ -261,7 +298,7 @@ void pollRadar() {
   }
 }
 
-// ---- HuskyLens (bus 2 via mux channel 0, 0x32), DFRobot's binary protocol. Frame:
+// ---- HuskyLens (bus 2, 0x32), DFRobot's binary protocol. Frame:
 // 55 AA 11 <len> <cmd> <data> <sum>, sum = low byte of the sum of every byte before it;
 // values are little-endian int16. Read as a byte stream, 16 bytes per read.
 const uint8_t HL_ADDR = 0x32, HL_REQ = 0x20, HL_INFO = 0x29, HL_BLOCK = 0x2A, HL_ARROW = 0x2B,
@@ -314,7 +351,7 @@ bool hlRead(HlFrame &f, uint32_t deadline) {
   }
 }
 bool huskyKnock() {
-  if (!huskyPower || !muxSelect(0x01)) return false;
+  if (!huskyPower) return false;
   bool ok = false;
   if (hlSend(HL_KNOCK)) {
     delay(5);
@@ -322,7 +359,6 @@ bool huskyKnock() {
     uint32_t deadline = millis() + 30;
     while (hlRead(f, deadline)) if (f.cmd == HL_OK) { ok = true; break; }
   }
-  muxSelect(0x00);
   return ok;
 }
 // One request -> "$H,..." in out. False if the HuskyLens did not answer properly.
@@ -347,14 +383,12 @@ bool huskyPollRaw(char *out, size_t cap) {
   return true;
 }
 bool huskyPoll(char *out, size_t cap) {
-  if (!huskyPower || !muxSelect(0x01)) return false;
-  bool ok = huskyPollRaw(out, cap);
-  muxSelect(0x00);
-  return ok;
+  if (!huskyPower) return false;
+  return huskyPollRaw(out, cap);
 }
 void huskyCommand(char *body) {
   uint8_t d[24];
-  if (!huskyPower || !muxSelect(0x01)) return;
+  if (!huskyPower) return;
   if (body[0] == 'K' && body[1] == ',') {
     int algo = atoi(body + 2);
     if (algo < 0 || algo > 6) rxBad++;
@@ -378,10 +412,8 @@ void huskyCommand(char *body) {
       hlSend(HL_NAME, d, n + 3);
     }
   }
-  muxSelect(0x00);
 }
 void setHuskyPower(bool on) {
-  if (!on) muxSelect(0x00);     // channel 0 off before the power goes
   huskyPower = on;
   digitalWrite(HUSKY_PWR, on ? HIGH : LOW);
   if (!on) huskyOk = false;
@@ -425,6 +457,65 @@ void pollRx() {
   }
 }
 
+// ---- Bus 2 recovery (fw 13). A chip that stops mid-byte can hold SDA low, and then nothing on
+// bus 2 answers: the bumper ToFs and the charger INA219 go blind with it. Seen with the
+// HuskyLens behind the PCA9548A (2026-12-28). Checked once a second: SDA or SCL low while the
+// bus is idle, or none of the bus 2 chips answering although some did before, two checks in a
+// row -> HuskyLens power off, 9 clock pulses and a STOP to free the bus, power back on. Repeats
+// back off (5 s, 30 s, then every 2 min) so a missing chip does not keep restarting the HuskyLens.
+const uint8_t BUS2_SDA = 16, BUS2_SCL = 27;
+uint32_t bus2Recoveries = 0;
+bool bus2Stuck = false;
+bool bus2LineLow() {
+  for (int i = 0; i < 3; i++) {
+    if (digitalRead(BUS2_SDA) && digitalRead(BUS2_SCL)) return false;
+    delayMicroseconds(50);
+  }
+  return true;
+}
+bool bus2Answers() {
+  return present(bus2, 0x30) || present(bus2, 0x31) || present(bus2, INA_ADDR) ||
+         (huskyPower && present(bus2, HL_ADDR));
+}
+void bus2Recover() {
+  bool wasOn = huskyPower;
+  if (wasOn) digitalWrite(HUSKY_PWR, LOW);
+  huskyOk = false;
+  bus2.end();
+  pinMode(BUS2_SDA, INPUT_PULLUP);
+  pinMode(BUS2_SCL, OUTPUT_OPEN_DRAIN); digitalWrite(BUS2_SCL, HIGH);
+  delay(300);                                    // HuskyLens fully off
+  for (int i = 0; i < 9 && !digitalRead(BUS2_SDA); i++) {
+    digitalWrite(BUS2_SCL, LOW);  delayMicroseconds(10);
+    digitalWrite(BUS2_SCL, HIGH); delayMicroseconds(10);
+  }
+  pinMode(BUS2_SDA, OUTPUT_OPEN_DRAIN);          // STOP: SDA rises while SCL is high
+  digitalWrite(BUS2_SDA, LOW);  delayMicroseconds(10);
+  digitalWrite(BUS2_SCL, HIGH); delayMicroseconds(10);
+  digitalWrite(BUS2_SDA, HIGH); delayMicroseconds(10);
+  bus2.begin(BUS2_SDA, BUS2_SCL, 100000); bus2.setTimeOut(20);
+  if (wasOn) digitalWrite(HUSKY_PWR, HIGH);      // it boots in ~1.5 s; the knock finds it again
+  inaChgOk = false;                              // set up again on the next check
+  bus2Recoveries++;
+  Serial.printf("# bus 2 recovery %lu: SDA %d SCL %d after\n", (unsigned long)bus2Recoveries,
+                digitalRead(BUS2_SDA), digitalRead(BUS2_SCL));
+}
+void bus2Check(uint32_t now) {
+  static bool seenAlive = false;
+  static uint8_t bad = 0, tries = 0;
+  static uint32_t nextTry = 0;
+  bool low = bus2LineLow();
+  bool alive = !low && bus2Answers();
+  if (alive) { seenAlive = true; bad = 0; tries = 0; bus2Stuck = false; return; }
+  if (!low && !seenAlive) return;                // nothing on bus 2 yet: not stuck, just empty
+  if (++bad < 2) return;
+  bus2Stuck = true;
+  if ((int32_t)(now - nextTry) < 0) return;
+  bus2Recover();
+  tries++;
+  nextTry = now + (tries < 2 ? 5000u : tries < 4 ? 30000u : 120000u);
+}
+
 void setup() {
   Serial.begin(115200);
   Serial2.setRxBufferSize(1024);
@@ -446,9 +537,7 @@ void setup() {
   startBumpers();
   inaChgOk = inaBegin(bus2, 0x399F);
   inaBatOk = inaBegin(Wire, 0x29E7);
-  muxOk = present(bus2, MUX_ADDR);
-  muxSelect(0x00);
-  ltcOk = present(bus2, LTC_ADDR);
+  ltcOk = ltcBegin();
   oledOk = present(Wire, 0x3C);
   if (oledOk) {
     oled.setBusClock(100000);
@@ -464,12 +553,12 @@ void setup() {
   if (adsOk) xTaskCreatePinnedToCore(adcTask, "adc", 4096, nullptr, 2, nullptr, 0);
   enableLoopWDT();   // the main loop stalls for 5 s -> the board restarts
   Serial.printf("# WALL-E sensor board fw %d: ADS %d head %d front %d rear %d OLED %d Husky %d "
-                "INA chg %d bat %d mux %d LTC %d\n", FW_VERSION, adsOk, headOk, frontOk, rearOk,
-                oledOk, huskyOk, inaChgOk, inaBatOk, muxOk, ltcOk);
+                "INA chg %d bat %d LTC %d\n", FW_VERSION, adsOk, headOk, frontOk, rearOk,
+                oledOk, huskyOk, inaChgOk, inaBatOk, ltcOk);
 }
 
 void loop() {
-  static uint32_t lastS = 0, lastA = 0, lastI = 0, lastP = 0, lastB = 0, lastBs = 0, lastR = 0;
+  static uint32_t lastS = 0, lastA = 0, lastI = 0, lastP = 0, lastB = 0, lastBs = 0, lastR = 0, lastC = 0;
   uint32_t now = millis();
   char b[128];
   pollRx();
@@ -489,6 +578,15 @@ void loop() {
     lastB = now;
     snprintf(b, sizeof(b), "B,%ld,%ld,%lld", (long)batShuntUv, (long)batBusMv, (long long)(batIntUvMs / 1000));
     sendFrame(b);
+  }
+  if (ltcOk && now - lastC >= (q ? 500u : 100u)) {
+    lastC = now;
+    if (ltcRead()) {
+      snprintf(b, sizeof(b), "C,%u,%u,%u,%u,%u", ltcCharge, ltcVolt, ltcCurr, ltcTemp, ltcStatus);
+      sendFrame(b);
+    } else {
+      ltcOk = false;
+    }
   }
   if (inaChgOk && now - lastP >= (q ? 500u : 100u)) {
     lastP = now;
@@ -537,17 +635,16 @@ void loop() {
     // devices plugged in (or back) later
     if (!inaChgOk) inaChgOk = inaBegin(bus2, 0x399F);
     if (!inaBatOk) inaBatOk = inaBegin(Wire, 0x29E7);
-    // re-checked every second (fw 9 only looked until found, so an unplugged mux stayed "found")
-    { bool was = muxOk; muxOk = present(bus2, MUX_ADDR); if (muxOk && !was) muxSelect(0x00); }
-    ltcOk = present(bus2, LTC_ADDR);
+    bus2Check(now);
+    if (!ltcOk) ltcOk = ltcBegin();
     int16_t dummy;
     if (inaBatOk && !inaRead(Wire, 0x02, dummy)) inaBatOk = false;
     if (inaChgOk && !inaRead(bus2, 0x02, dummy)) inaChgOk = false;
     int flags = adsOk | headLive << 1 | frontLive << 2 | rearLive << 3 | oledOk << 4 | huskyOk << 5 |
-                inaChgOk << 6 | inaBatOk << 7 | muxOk << 8 | ltcOk << 9 | radarLive << 10 | huskyPower << 11;
-    snprintf(b, sizeof(b), "I,%d,%lu,%d,%lu,%lu,%lu,%lu,%d,%lu", FW_VERSION, (unsigned long)(now / 1000), flags,
+                inaChgOk << 6 | inaBatOk << 7 | bus2Stuck << 8 | ltcOk << 9 | radarLive << 10 | huskyPower << 11;
+    snprintf(b, sizeof(b), "I,%d,%lu,%d,%lu,%lu,%lu,%lu,%d,%lu,%lu", FW_VERSION, (unsigned long)(now / 1000), flags,
              (unsigned long)encL.bad, (unsigned long)encR.bad, (unsigned long)rxBad, (unsigned long)tofRestarts,
-             q ? 1 : 0, (unsigned long)radarFrames);
+             q ? 1 : 0, (unsigned long)radarFrames, (unsigned long)bus2Recoveries);
     sendFrame(b);
   }
   // A silent ToF (or one that failed at boot) is set up again: every 3 s for the first

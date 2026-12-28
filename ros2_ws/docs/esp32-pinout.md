@@ -46,7 +46,7 @@ Full drawing with every device's wiring (November 2026 upgrade): https://claude.
 |---|---|---|
 | **21** | I2C bus 1 SDA | ADS1115, OLED, head VL53L1X (head cable), battery INA219 0x40 (temporary gauge) |
 | **22** | I2C bus 1 SCL | same as above |
-| **16** | I2C bus 2 SDA | front + rear VL53L1X, LTC2944, INA219, PCA9548A (HuskyLens on its channel 0) |
+| **16** | I2C bus 2 SDA | front + rear VL53L1X, charger INA219, HuskyLens |
 | **27** | I2C bus 2 SCL | same as bus 2 SDA (moved from GPIO17 on 2026-11-28: GPIO17 is shorted to ground on this board) |
 | 17 | **Do not use on this board** | stuck low (shorted to GND) |
 | **4** | XSHUT, front VL53L1X | front ToF XSHUT |
@@ -58,7 +58,7 @@ Full drawing with every device's wiring (November 2026 upgrade): https://claude.
 | **14** | UART2 TX → Pi | Pi header pin 10 (GPIO15 / RXD) |
 | **23** | UART2 RX ← Pi | Pi header pin 8 (GPIO14 / TXD) |
 | VIN | 5 V in from the MP1584 (5.1 V), and the 5 V rail for sensors | HuskyLens (through the P-FET), radar, both cliff sensors, D4184 |
-| 3V3 | 3.3 V out (board regulator) | ADS1115, OLED, ToF ×3, encoders, INA219, PCA9548A, LTC2944 header |
+| 3V3 | 3.3 V out (board regulator) | ADS1115, OLED, ToF ×3, encoders, INA219, LTC2944 header |
 | GND | common ground | Pi, every sensor, battery negative |
 | **18** | HuskyLens power | D4184 module PWM (high = on) |
 | **19** | UART1 TX → radar | HLK-LD2450 RX |
@@ -81,10 +81,10 @@ GPIO25; it was replaced, and the right encoder stays on 25/26.)
 | 1 | VL53L1X head | 0x29 | the only ToF on bus 1, no XSHUT needed |
 | 2 | VL53L1X front | 0x29 → 0x30 at boot | XSHUT on GPIO4 |
 | 2 | VL53L1X rear | 0x29 → 0x31 at boot | XSHUT on GPIO13 |
-| 2 | HuskyLens | 0x32 | set Protocol Type to I2C in its menu |
+| 2 | HuskyLens | 0x32 | set Protocol Type to I2C in its menu; straight on bus 2 (no mux) |
 
 Pin names vary between modules but mean the same two wires: **SCL = SCK =
-CLK** (clock) always goes to GPIO22 (bus 1) or GPIO17 (bus 2), and **SDA =
+CLK** (clock) always goes to GPIO22 (bus 1) or GPIO27 (bus 2), and **SDA =
 DAT** (data) to GPIO21 or GPIO16. The order printed on a module doesn't
 matter: match the names, not the positions.
 
@@ -258,7 +258,7 @@ motor power wires (M+/M-) stay on the HAT's motor ports.
 | VIN | 3V3 | 3V3 | 3V3 (head cable) |
 | GND | GND | GND | GND (head cable) |
 | SDA | GPIO16 | GPIO16 | GPIO21 (head cable) |
-| SCL | GPIO17 | GPIO17 | GPIO22 (head cable) |
+| SCL | GPIO27 | GPIO27 | GPIO22 (head cable) |
 | XSHUT | GPIO4 | GPIO13 | not connected |
 | GPIO1 (interrupt) | not connected | not connected | not connected |
 
@@ -277,7 +277,19 @@ labels the centre box with it, and "find the son" will use it.
 | + (red) | power | VIN (5 V, head cable) |
 | − (black) | GND | GND (head cable) |
 | T (green) | SDA | GPIO16 (bus 2, head cable) |
-| R (blue) | SCL | GPIO17 (bus 2, head cable) |
+| R (blue) | SCL | GPIO27 (bus 2, head cable) |
+
+No I2C mux. A PCA9548A was tried on 2026-12-28 and removed the same day:
+through it the HuskyLens was never found with 4.7k pull-ups on the channel
+(channels 0 and 4 alike), and without them it answered for a few seconds and
+then held bus 2 low, taking the bumper ToFs and charger INA219 down with it.
+Straight on bus 2 it ran for minutes without a fault, and switched off
+(GPIO18) it does not load the bus. 0x32 clashes with nothing on bus 2.
+
+Fw 13 frees a stuck bus 2 by itself: SDA or SCL held low, or every bus 2 chip
+silent, for two checks a second apart -> HuskyLens power off, nine clock
+pulses and a STOP, power back on. Repeats back off (5 s, 30 s, then every
+2 min). The console's device check shows the count ("I2C bus 2").
 
 Before connecting T and R: power it (+ and − only), then measure T and R to
 GND. At 3.3 V or less, connect directly; at about 5 V, put a BSS138 level
@@ -296,7 +308,7 @@ with its own SCL if you can:
 | SDA1 | GPIO21 (bus 1) | head VL53L1X SDA |
 | SCL1 | GPIO22 (bus 1) | head VL53L1X SCL |
 | SDA2 | GPIO16 (bus 2) | HuskyLens T |
-| SCL2 | GPIO17 (bus 2) | HuskyLens R |
+| SCL2 | GPIO27 (bus 2) | HuskyLens R |
 
 ## Power
 

@@ -103,7 +103,7 @@ DEFAULTS = {
     # Where the pack voltage comes from: "ina219" = the INA219's bus voltage
     # (VIN- sits on BMS P+; falls back to the divider if it goes quiet), or
     # "adc" = the divider on battery.channel.
-    "battery.source": "ina219",          # or "ina219_battery" (fw 8, battery INA219)
+    "battery.source": "ina219",          # or "ina219_battery" (fw 8) / "ltc2944" (fw 11): /esp32/battery
     # -- chargers: divider ratios on the ESP32's ADS1115 (pin volts x ratio = input volts)
     "charger.jack_channel": 0,
     "charger.jack_ratio": 30.6,          # 578k / 19.5k as built
@@ -277,7 +277,8 @@ class PowerNode(Node):
         self.samples: deque[float] = deque(maxlen=9)
         self.voltage = 0.0
         self.percent = 0
-        self.gauge = Gauge(self.p.battery_cells, self.p.battery_internal_ohm)
+        self.gauge = Gauge(self.p.battery_cells, self.p.battery_internal_ohm,
+                           capacity_ah=float(self.p.battery_capacity_ah))
         self.log_dir = os.path.expanduser(self.p.battery_log_dir
                                           or str(calibration.config_dir() / "battery"))
         self._restored = False
@@ -313,6 +314,9 @@ class PowerNode(Node):
         self.bat_a = math.nan
         self.bat_v = math.nan
         self.bat_ah = math.nan
+        self._usb_above_since = None     # USB-C input clearly above the battery since
+        self.chip_ah = math.nan          # LTC2944 register (Ah), compared across restarts
+        self.chip_span_ah = math.nan
         self.bat_at = 0.0
         self.analog = [math.nan] * 4
         self.net_smooth = math.nan         # net battery current, averaged, for the time estimates
@@ -415,11 +419,14 @@ class PowerNode(Node):
         if len(msg.data) < 3:
             return
         self.bat_a, self.bat_v, self.bat_ah = (float(x) for x in msg.data[:3])
+        if len(msg.data) >= 5:          # LTC2944 (fw 11): the chip's own register, and its span
+            self.chip_ah, self.chip_span_ah = float(msg.data[3]), float(msg.data[4])
         self.bat_at = time.monotonic()
         self._update_charging()
 
     def _battery_ina_fresh(self) -> bool:
-        return self.p.battery_source == "ina219_battery" and time.monotonic() - self.bat_at < 2.0
+        return (self.p.battery_source in ("ina219_battery", "ltc2944")
+                and time.monotonic() - self.bat_at < 2.0)
 
     def _on_analog_pins(self, msg: Float32MultiArray) -> None:
         self.analog = [float(x) for x in msg.data[:4]] + [math.nan] * (4 - len(msg.data[:4]))
@@ -440,8 +447,17 @@ class PowerNode(Node):
             # battery voltage minus 0.4 V, unplugged or not. So USB-C counts as plugged
             # when the charger supplies current, or its input is clearly ABOVE the battery
             # (the leak always sits below it).
-            supplying = self._charger_fresh() and self.charger_a > 0.03
-            above = usbc is not None and usbc > limit and usbc > battery_v + 0.2
+            # 2026-12-28: behind the ideal diode the input still floats to ~battery - 0.6 V
+            # through leakage, and a motor start sags the battery below it, so "above"
+            # needs a clear 1 V margin held for 3 s; current flowing counts at once.
+            supplying = self._charger_fresh() and self.charger_a > 0.05
+            now = time.monotonic()
+            if usbc is not None and usbc > limit and usbc > battery_v + 1.0:
+                if self._usb_above_since is None:
+                    self._usb_above_since = now
+            else:
+                self._usb_above_since = None
+            above = self._usb_above_since is not None and now - self._usb_above_since >= 3.0
             return supplying or above
         plugged = []
         if jack is not None and jack > limit:
@@ -498,7 +514,7 @@ class PowerNode(Node):
 
     def _read_battery(self) -> None:
         if self._battery_ina_fresh() and self.bat_v > 0.5:
-            self.voltage_source = "battery INA219"
+            self.voltage_source = "LTC2944" if self.p.battery_source == "ltc2944" else "battery INA219"
             self.samples.append(self.bat_v)
         elif self.p.battery_source == "ina219" and self._charger_fresh() and self.charger_v > 0.5:
             self.voltage_source = "INA219"
@@ -519,7 +535,10 @@ class PowerNode(Node):
         if self.voltage >= BATTERY_ABSENT_V:
             if not self._restored:
                 self._restore_gauge()
-            self.percent = self.gauge.update(self.voltage, self.battery_current(), self.charging)
+            counter = (self.bat_ah if self.p.battery_source == "ltc2944" and self._battery_ina_fresh()
+                       and not math.isnan(self.bat_ah) else None)
+            self.percent = self.gauge.update(self.voltage, self.battery_current(), self.charging,
+                                             counter_ah=counter)
             self._smooth_net()
         # Under a volt is not a flat 2S pack, it is no pack: a divider with
         # nothing on it, or a floating input on the bench. Treating it as
@@ -578,15 +597,31 @@ class PowerNode(Node):
         return os.path.join(self.log_dir, "state.json")
 
     def _restore_gauge(self) -> None:
-        """Amp-hours since full survive a restart -- unless the pack now looks
-        freshly charged (charged with the robot off), which starts them at 0."""
+        """Amp-hours since full survive a restart. With the LTC2944 the chip counted
+        whatever happened while the robot was off. Without it, a pack that RESTS near
+        4.1 V/cell (charged with the robot off) starts at 0. Not while a charger is
+        pushing current in: that lifts the voltage too (2026-12-27: a restart while
+        charging at 20.5 V wrongly read as full)."""
         self._restored = True
-        if self.voltage / self.gauge.cells >= 4.10:
+        net = self.battery_current()
+        counting = self.p.battery_source == "ltc2944" and not math.isnan(self.chip_ah)
+        resting = not math.isnan(net) and abs(net) < 0.15
+        if not counting and resting and self.voltage / self.gauge.cells >= 4.10:
             self.gauge.events.append("full (charged while off)")
             return
         try:
             with open(self._state_file(), encoding="utf-8") as f:
-                self.gauge.ah_since_full = float(json.load(f).get("ah_since_full", 0.0))
+                state = json.load(f)
+            self.gauge.ah_since_full = float(state.get("ah_since_full", 0.0))
+            # LTC2944: what the chip counted while the robot was off (charged or drained).
+            # The register wraps, so take the shorter way round. A chip that lost power
+            # restarts at mid-scale; the gauge's voltage re-sync catches that.
+            saved = state.get("chip_ah")
+            if saved is not None and not math.isnan(self.chip_ah) and self.chip_span_ah > 0:
+                span = self.chip_span_ah
+                moved = (self.chip_ah - float(saved) + span / 2) % span - span / 2
+                self.gauge.ah_since_full = max(0.0, self.gauge.ah_since_full - moved)
+                self.gauge.events.append(f"while off: {moved:+.3f} Ah")
         except (OSError, ValueError, TypeError):
             pass
 
@@ -614,7 +649,8 @@ class PowerNode(Node):
                     writer.writeheader()
                 writer.writerow(row)
             with open(self._state_file() + ".tmp", "w", encoding="utf-8") as f:
-                json.dump({"ah_since_full": g.ah_since_full, "at": row["time"]}, f)
+                json.dump({"ah_since_full": g.ah_since_full, "at": row["time"],
+                           "chip_ah": None if math.isnan(self.chip_ah) else round(self.chip_ah, 5)}, f)
             os.replace(self._state_file() + ".tmp", self._state_file())
         except OSError as exc:
             self.get_logger().warning(f"battery log: {exc}", throttle_duration_sec=600.0)

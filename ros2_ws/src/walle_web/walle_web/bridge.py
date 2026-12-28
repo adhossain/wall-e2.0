@@ -1007,17 +1007,26 @@ class Bridge(SkillsMixin, Node):
                  + (f" from {battery.get('voltage_source')}" if battery.get("voltage_source") else "")
                  if battery.get("present")
                  else "no reading" if battery else "power node not running"),
+            *([] if devices.get("ltc2944") and not devices.get("ina219_battery") else [
             item("Battery current (INA219, R005)", devices.get("ina219_battery")
-                 and battery.get("battery_ina219") is not None,
-                 ((lambda b: f"{b['current_a']:+.3f} A ("
+                     and battery.get("battery_ina219") is not None,
+                     ((lambda b: f"{b['current_a']:+.3f} A ("
+                       + ("charging" if b["current_a"] > 0.02 else "robot drawing" if b["current_a"] < -0.02
+                          else "idle") + f"), {b['voltage']} V, {abs(b['current_a'] * b['voltage']):.1f} W")
+                      (battery["battery_ina219"]) if battery.get("battery_ina219")
+                      else esp_missing if not devices.get("ina219_battery") else "no reading")
+                     + rawtxt(raw.get("battery_ina219"))),
+            ]),
+            item("Battery gauge (LTC2944, R005)", devices.get("ltc2944") and bool(raw.get("ltc2944")),
+                 ((lambda b, t: f"{b['current_a']:+.3f} A ("
                    + ("charging" if b["current_a"] > 0.02 else "robot drawing" if b["current_a"] < -0.02
-                      else "idle") + f"), {b['voltage']} V, {abs(b['current_a'] * b['voltage']):.1f} W")
-                  (battery["battery_ina219"]) if battery.get("battery_ina219")
-                  else esp_missing if not devices.get("ina219_battery") else "no reading")
-                 + rawtxt(raw.get("battery_ina219"))),
-            item("Battery gauge (LTC2944)", True,
-                 "fitted" if devices.get("ltc2944") else
-                 "not fitted -- the battery INA219 stands in (no counting while the robot is off)"),
+                      else "idle") + f"), {b['voltage']} V, {abs(b['current_a'] * b['voltage']):.1f} W, "
+                   f"{t.get('temp_c')} C")
+                  (battery["battery_ina219"], raw["ltc2944"])
+                  if battery.get("battery_ina219") and raw.get("ltc2944")
+                  else "found, no readings yet" if devices.get("ltc2944")
+                  else esp_missing if not esp.get("link_up", True) else "not found (bus 1 or 2, 0x64)")
+                 + rawtxt(raw.get("ltc2944"))),
             item("Charger current (INA219, USB-C)", devices.get("ina219") and battery.get("charger_a") is not None,
                  ((f"{battery.get('charger_a')} A in at {battery.get('charger_v')} V "
                   f"({abs(battery.get('charger_a') * battery.get('charger_v')):.1f} W)"
@@ -1068,8 +1077,11 @@ class Bridge(SkillsMixin, Node):
                       or f"{side.get('distance', 0):.0f} cm")
             items.append(item(label, ok, detail + rawtxt(raw.get(f"tof_{which}"))))
         husky = esp.get("huskylens") or {}
-        items.append(item("I2C mux (PCA9548A)", devices.get("mux"),
-                          "found (HuskyLens on channel 0)" if devices.get("mux") else esp_missing))
+        if esp.get("firmware") and esp["firmware"] >= 13:
+            rec = esp.get("bus2_recoveries") or 0
+            items.append(item("I2C bus 2", not devices.get("bus2_stuck"),
+                              ("STUCK: a chip holds the bus low" if devices.get("bus2_stuck") else "ok")
+                              + (f", freed {rec} time{'s' if rec != 1 else ''} since ESP32 boot" if rec else "")))
         items.append(item("HuskyLens", devices.get("huskylens") or esp.get("husky_power") is False,
                           ("switched off (robot asleep or turned off)" if esp.get("husky_power") is False
                            else f"{husky.get('mode', '?')} mode, {husky.get('learned', 0)} learned, "

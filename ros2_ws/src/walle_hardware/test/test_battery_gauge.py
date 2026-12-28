@@ -58,3 +58,34 @@ def test_time_estimates():
     assert t["time_left_min"] == 300 and t["time_to_full_min"] is None
     assert time_estimates(60, 0.01, 5.0) == {"time_to_full_min": None, "time_left_min": None}
     assert time_estimates(100, 0.3, 5.0)["time_to_full_min"] == 0
+
+
+def test_coulomb_mode_counts_amp_hours_not_voltage():
+    from walle_hardware.battery_gauge import Gauge
+    g = Gauge(cells=5, capacity_ah=5.0)
+    g.ah_since_full = 1.0                       # 80 %
+    t = 0.0
+    g.update(19.4, -0.5, False, now=t, counter_ah=10.0)
+    assert g.percent == 80
+    # 0.5 Ah drawn: 70 %, whatever the voltage does
+    for t in range(1, 200):
+        pct = g.update(19.0, -1.5, False, now=float(t) * 5, counter_ah=10.0 - 0.5 * t / 199)
+    assert pct == 70
+
+
+def test_coulomb_mode_charger_does_not_make_it_jump():
+    from walle_hardware.battery_gauge import Gauge
+    g = Gauge(cells=5, capacity_ah=5.0)
+    g.ah_since_full = 2.5                       # 50 %
+    g.update(18.9, -0.4, False, now=0.0, counter_ah=0.0)
+    pct = g.update(20.2, 1.6, True, now=1.0, counter_ah=0.0)   # plugged in: voltage jumps up
+    assert pct == 50
+
+
+def test_coulomb_mode_resyncs_when_far_from_voltage():
+    from walle_hardware.battery_gauge import Gauge
+    g = Gauge(cells=5, capacity_ah=5.0)
+    g.ah_since_full = 0.0                       # says 100 %, but the pack rests at 3.70 V/cell
+    for t in range(0, 900, 10):
+        pct = g.update(18.5, -0.3, False, now=float(t), counter_ah=0.0)
+    assert pct < 30 and any("resync" in e for e in g.take_events())

@@ -78,6 +78,11 @@ DEFAULTS = {
     "battery.shunt_ohms": 0.005,
     "battery.sign": 1.0,
     "battery.offset_a": 0.0,         # zero offset (amps, after the sign), robot off
+    # LTC2944 battery gauge (fw 11): replaces the battery INA219 (bus 1, 2026-12-27). When
+    # its frames arrive, /esp32/battery comes from it and the INA219's are ignored.
+    "ltc2944.shunt_ohms": 0.005,     # R005 on the module
+    "ltc2944.sign": 1.0,             # -1 if charging reads negative as wired
+    "ltc2944.prescaler": 256,        # must match the firmware (control register 0xE0)
     # LD2450 radar: where it sits on the robot and which way it faces
     "radar.x_m": 0.10,               # the head's pan axis, ahead of base_link (rear axle)
     "radar.arm_m": 0.0,              # radar ahead of the pan axis, turning with the head
@@ -195,6 +200,9 @@ class Esp32Node(Node):
         self.charger = None
         self.battery_pub = self.create_publisher(Float32MultiArray, "/esp32/battery", 10)
         self.battery = None
+        self._gauge_at = 0.0             # LTC2944 (fw 11): last frame, charge register, Ah counted
+        self._gauge_charge = None
+        self._gauge_ah = 0.0
         self.cliff_rear_pub = self.create_publisher(Float32, "/esp32/cliff_rear_v", 50)
         self.radar_pub = self.create_publisher(String, "/radar/targets", 10)
         self.radar = []
@@ -294,7 +302,11 @@ class Esp32Node(Node):
             amps = float(self.p.ina219_sign) * shunt_v / self.p.ina219_shunt_ohms - self.p.ina219_offset_a
             self.charger = (amps, bus_v)
             self.charger_pub.publish(Float32MultiArray(data=[float(amps), float(bus_v)]))
+        elif kind == "gauge":
+            self._on_gauge(value)
         elif kind == "battery":
+            if time.monotonic() - self._gauge_at < 2.0:
+                return                   # the LTC2944 is the battery source while it reports
             shunt_v, bus_v, int_vs = value
             self.raw["battery_ina219"] = {"shunt_uV": round(shunt_v * 1e6), "bus_mV": round(bus_v * 1000),
                                           "sum_uVs": round(int_vs * 1e6)}
@@ -498,6 +510,29 @@ class Esp32Node(Node):
         self.link.write(encode(f"O,{1 if msg.data else 0}"))
 
     # -- status -----------------------------------------------------------------
+    def _on_gauge(self, value) -> None:
+        """LTC2944 raw registers -> /esp32/battery [amps, volts, Ah since this node started,
+        the chip's own register in Ah (wraps), the register's full span in Ah]. The chip
+        keeps counting while the Pi is off, so the power node compares its register
+        across restarts."""
+        charge, volt, curr, temp, status = value
+        ohms, sign = float(self.p.ltc2944_shunt_ohms), float(self.p.ltc2944_sign)
+        q_ah = 0.340e-3 * (0.05 / ohms) * (int(self.p.ltc2944_prescaler) / 4096.0)
+        if self._gauge_charge is not None:
+            step = (charge - self._gauge_charge + 32768) % 65536 - 32768     # the register wraps
+            self._gauge_ah += sign * step * q_ah
+        self._gauge_charge = charge
+        volts = 70.8 * volt / 65535.0
+        amps = sign * (0.064 / ohms) * (curr - 32767) / 32767.0
+        temp_c = 510.0 * temp / 65535.0 - 273.15
+        self._gauge_at = time.monotonic()
+        self.raw["ltc2944"] = {"charge": charge, "volt": volt, "curr": curr, "temp": temp,
+                               "status": status, "temp_c": round(temp_c, 1)}
+        self.battery = (amps, volts, self._gauge_ah)
+        chip_ah = sign * (charge - 32767) * q_ah
+        self.battery_pub.publish(Float32MultiArray(data=[float(amps), float(volts), float(self._gauge_ah),
+                                                         float(chip_ah), float(65536 * q_ah)]))
+
     def _publish_status(self) -> None:
         now = time.monotonic()
         mark, counts = self._rate_mark
@@ -531,6 +566,7 @@ class Esp32Node(Node):
             "rates_hz": self.rates, "restarts": parser.restarts,
             "bad_frames": parser.bad_frames, "board_rx_bad": info.rx_bad if info else None,
             "tof_restarts": info.tof_restarts if info else None,
+            "bus2_recoveries": info.bus2_recoveries if info else None,
             "port_reopens": self.link.reopens,
             "quiet": info.quiet if info else None,
             "encoders": {"left": self.sample.left if self.sample else None,

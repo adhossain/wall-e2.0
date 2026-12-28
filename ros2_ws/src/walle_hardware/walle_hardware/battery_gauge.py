@@ -17,6 +17,15 @@ near 4.2 V and the current into them tapered off.
 It also counts amp-hours drawn since the last full charge -- with the
 battery log, that measures the pack's real capacity and shows whether it is
 fading.
+
+Coulomb mode (LTC2944, Dec 2026): when update() gets counter_ah (the gauge
+chip's running amp-hour count, + = into the pack) and a capacity, the
+percentage comes from the amp-hours, not the voltage: 100 % at the last full
+charge, minus what has been drawn since. It no longer jumps when the charger
+is plugged in or a motor starts. If the count and the resting voltage
+disagree by more than resync_pct for resync_s (a chip that lost power, a wrong
+capacity), off the charger and with little current flowing (so the resting
+voltage can be trusted), the count is re-synced to the voltage.
 """
 
 from __future__ import annotations
@@ -43,7 +52,9 @@ def percent_from_cell(volts: float) -> float:
 
 class Gauge:
     def __init__(self, cells: int = 2, internal_ohm: float = 0.15, smooth_s: float = 30.0,
-                 full_cell_v: float = 4.15, full_taper_a: float = 0.15) -> None:
+                 full_cell_v: float = 4.15, full_taper_a: float = 0.15,
+                 capacity_ah: float = 0.0, resync_pct: float = 25.0, resync_s: float = 600.0,
+                 resync_max_a: float = 0.6) -> None:
         self.cells = max(1, int(cells))
         self.internal_ohm = float(internal_ohm)
         self.smooth_s = float(smooth_s)
@@ -54,14 +65,22 @@ class Gauge:
         self.ah_since_full = 0.0        # drawn out of the pack since the charger last finished
         self.full = False               # the charger has finished (until it is unplugged)
         self.events: list[str] = []     # "full", "charger on", "charger off" -- for the log
+        self.capacity_ah = float(capacity_ah)
+        self.resync_pct = float(resync_pct)
+        self.resync_s = float(resync_s)
+        self.resync_max_a = float(resync_max_a)
+        self._disagree_since = None
+        self.coulomb = False            # the last update had a gauge-chip count
+        self._counter = None
         self._at = None
         self._started = None
         self._was_charging = None
 
     def update(self, voltage: float, net_a: float, charging: bool | None,
-               now: float | None = None) -> int:
+               now: float | None = None, counter_ah: float | None = None) -> int:
         """voltage: measured pack volts. net_a: amps INTO the pack (+ charging,
-        - discharging; nan if unknown). charging: the charger is delivering."""
+        - discharging; nan if unknown). charging: the charger is delivering.
+        counter_ah: a gauge chip's amp-hour count (+ into the pack), or None."""
         now = time.monotonic() if now is None else now
         if self._started is None:
             self._started = now
@@ -74,7 +93,13 @@ class Gauge:
         else:
             alpha = dt / (self.smooth_s + dt)
             self.rest_v += alpha * (rest - self.rest_v)
-        if known:
+        self.coulomb = counter_ah is not None and self.capacity_ah > 0
+        if counter_ah is not None:
+            if self._counter is not None:
+                self.ah_since_full = max(0.0, self.ah_since_full - (counter_ah - self._counter))
+            self._counter = counter_ah
+        elif known:
+            self._counter = None
             self.ah_since_full = max(0.0, self.ah_since_full - net_a * dt / 3600.0)
 
         if charging is not None and self._was_charging is not None and charging != self._was_charging:
@@ -85,6 +110,20 @@ class Gauge:
 
         cell = self.rest_v / self.cells
         estimate = percent_from_cell(cell)
+        if self.coulomb:
+            counted = 100.0 * (1.0 - self.ah_since_full / self.capacity_ah)
+            quiet = not charging and known and abs(net_a) < self.resync_max_a
+            if quiet and abs(counted - estimate) > self.resync_pct:
+                if self._disagree_since is None:
+                    self._disagree_since = now
+                if now - self._disagree_since >= self.resync_s:
+                    self.ah_since_full = self.capacity_ah * (1.0 - estimate / 100.0)
+                    self.events.append(f"resync to voltage ({counted:.0f} -> {estimate:.0f} %)")
+                    counted = estimate
+                    self._disagree_since = None
+            else:
+                self._disagree_since = None
+            estimate = counted
         if charging:
             # Done when the cells are near 4.2 V and hardly any current still
             # goes in (the charger tapering in its constant-voltage phase).
@@ -94,7 +133,7 @@ class Gauge:
                 self.ah_since_full = 0.0
                 self.events.append("full")
             estimate = 100.0 if self.full else min(estimate, 99.0)
-        elif self.percent and not charging and now - self._started > 120.0:
+        elif self.percent and not charging and not self.coulomb and now - self._started > 120.0:
             # Off the charger the charge can only go down; a reading that
             # creeps up (load dropped, pack relaxing) is held at the old value.
             # Not in the first two minutes, so a start under a heavy load

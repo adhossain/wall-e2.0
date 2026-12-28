@@ -33,8 +33,15 @@ def test_parser_events():
     assert kind == "info" and info.uptime_s == 42 and info.bad_right == 3
     assert info.devices == {"ads": True, "tof_head": True, "tof_front": True,
                             "tof_rear": True, "oled": False, "huskylens": True,
-                            "ina219": False, "ina219_battery": False, "mux": False,
+                            "ina219": False, "ina219_battery": False, "bus2_stuck": False,
                             "ltc2944": False, "radar": False, "husky_power": False}
+
+
+def test_fw13_info_frame():
+    p = Parser()
+    kind, info = p.feed(encode("I,13,5,256,0,0,0,2,0,40,3").decode())
+    assert kind == "info" and info.firmware == 13 and info.radar_frames == 40
+    assert info.bus2_recoveries == 3 and info.devices["bus2_stuck"]
 
 
 def test_fw8_frames():
@@ -110,3 +117,9 @@ def test_husky_frame_empty_and_malformed():
     assert h.algo == -1 and h.objects == []
     p = Parser()
     assert p.feed(encode("H,0,1,0,2,b,1,1,1,1,1").decode()) is None    # says 2, carries 1
+
+
+
+def test_ltc2944_gauge_frame():
+    assert Parser().feed(encode("C,32767,19000,33000,31000,0").decode()) == \
+        ("gauge", (32767, 19000, 33000, 31000, 0))

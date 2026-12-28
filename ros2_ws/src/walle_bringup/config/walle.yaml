@@ -144,9 +144,9 @@ power:
     i2c_bus: 1
     address: 72                    # 0x48, local chips only
     battery:
-      # 5S2P pack since Nov 2026. Voltage AND net current from the battery INA219
-      # (R005 in the main battery wire, standing in for the blown LTC2944).
-      source: ina219_battery
+      # 5S2P pack since Nov 2026. Voltage AND net current from the LTC2944 gauge
+      # (bus 1, R005, fitted 2026-12-27 in place of the battery INA219).
+      source: ltc2944
       channel: 0
       divider_top: 30000.0         # "Voltage Sensor" module: 30k/7.5k (x5) on the raw pack
       divider_bottom: 7500.0
@@ -159,10 +159,12 @@ power:
       warn_v: 16.0                 # 3.2 V/cell under load
       poll_s: 2.0
     charger:                       # dividers on the ESP32's ADS1115
-      jack_channel: 0
-      jack_ratio: 30.6             # DC jack (green BMS C+): 578k / 19.5k as built
-      usbc_channel: 3
-      usbc_ratio: 7.8              # USB-C input: 102k / 15k as built
+      # -1 = not wired (2026-12-27: both dividers disconnected; an open ADS input
+      # floats and read as a ~20 V charger). Put the channel back when re-wired.
+      jack_channel: -1             # was 0: DC jack (green BMS C+), 578k / 19.5k; green BMS removed
+      jack_ratio: 30.6
+      usbc_channel: 3              # USB-C VBUS on the charger board, 102k / 15k (re-wired 2026-12-28)
+      usbc_ratio: 7.8
       plugged_v: 4.5               # USB-C PD may give 5, 9, 12, 15 or 20 V
     cliff:
       enabled: true
@@ -191,7 +193,11 @@ esp32:
       shunt_ohms: 0.005            # R005 fitted 2026-12-03 (was the stock R100): less voltage drop
       sign: -1.0                   # sense wires reversed when the shunt was changed (charging read negative)
       offset_a: 0.038              # measured 2026-12-03, charger unplugged: chip offset ~ -195 uV over R005
-    battery:                       # battery INA219 (bus 1), stand-in for the LTC2944
+    ltc2944:                       # battery gauge, bus 1 (fw 11), in the main battery wire
+      shunt_ohms: 0.005            # R005 on the module
+      sign: 1.0                    # CHECK: charging must read positive
+      prescaler: 256               # matches the firmware's control register (0xE0)
+    battery:                       # battery INA219 (bus 1), replaced by the LTC2944 2026-12-27
       shunt_ohms: 0.005            # R005 in the main battery wire
       sign: -1.0                   # flipped 2026-12-03: sense wires swapped in the rebuild (charging read negative)
       offset_a: 0.0                # REDO: reading with the robot switched off
